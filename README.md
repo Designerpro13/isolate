@@ -54,13 +54,13 @@ ISOLATE_DEBUG=1 ./target/debug/isolate -view ./file.pdf   # forwards WebView con
 
 | Category | Extensions | Status |
 |----------|-----------|--------|
-| Plain Text | .txt, .md, .csv, .json, .xml, .yaml, .py, .rs, .js, .html, ... | ✅ Working |
-| PDF | .pdf | ✅ Working |
-| Images | .png, .jpg, .gif, .svg, .webp, .bmp, .ico, .tiff | ✅ Working |
-| MS Office | .doc, .docx, .xls, .xlsx, .ppt, .pptx | ⬜ Task 6 |
-| OpenDocument | .odt, .ods, .odp | ⬜ Task 6 |
-| Multimedia | .mp4, .webm, .mp3, .ogg, .wav, .flac | ⬜ Task 7 |
-| Archives | .zip, .tar, .gz, .7z, .rar | ⬜ Task 7 |
+| Plain Text | .txt, .md, .csv, .json, .xml, .yaml, .py, .rs, .js, .html, ... |   Working |
+| PDF | .pdf |   Working |
+| Images | .png, .jpg, .gif, .svg, .webp, .bmp, .ico, .tiff |   Working |
+| MS Office | .doc, .docx, .xls, .xlsx, .ppt, .pptx |  [ToDo]Task 6 |
+| OpenDocument | .odt, .ods, .odp |  [ToDo]Task 6 |
+| Multimedia | .mp4, .webm, .mp3, .ogg, .wav, .flac |  [ToDo]Task 7 |
+| Archives | .zip, .tar, .gz, .7z, .rar |  [ToDo]Task 7 |
 
 ## Architecture
 
@@ -72,9 +72,9 @@ Host System
     ├── Bubblewrap (Linux) / sandbox-exec (macOS — Task 10)
     ├── LibreOffice Headless (document conversion — Task 6)
     └── Tauri Viewer (webview rendering)
-        ├── pdf.js (PDF)              ✅ vendored, offline
-        ├── image renderer            ✅
-        └── HTML5 media / ZIP tree    ⬜ Task 7
+        ├── pdf.js (PDF)              [YES]  vendored, offline
+        ├── image renderer            [YES]
+        └── HTML5 media / ZIP tree     [ToDo]Task 7
 ```
 
 ## v1.5 Features (Planned — Task 11)

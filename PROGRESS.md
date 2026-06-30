@@ -11,11 +11,11 @@ Last updated: 2026-06-30
 
 | # | Task | Status |
 |---|------|--------|
-| 1 | Project Scaffolding & CLI Argument Parsing | ✅ Done |
-| 2 | Session Manager — Lifecycle Tracking | ✅ Done |
-| 3 | Bubblewrap Sandbox Orchestration (Linux) | ✅ Done |
-| 4 | Tauri Viewer Shell — Basic Window & File Loading | ✅ Done |
-| 5 | Document Rendering — PDF & Images | ✅ Done |
+| 1 | Project Scaffolding & CLI Argument Parsing |  Done |
+| 2 | Session Manager — Lifecycle Tracking |  Done |
+| 3 | Bubblewrap Sandbox Orchestration (Linux) |  Done |
+| 4 | Tauri Viewer Shell — Basic Window & File Loading |  Done |
+| 5 | Document Rendering — PDF & Images |  Done |
 | 6 | Document Rendering — MS Office via LibreOffice | ⬜ Not started |
 | 7 | Document Rendering — Multimedia & ZIP Viewer | ⬜ Not started |
 | 8 | Viewer Polish — Copy, Toolbar, Keyboard Shortcuts | ⬜ Not started |
@@ -166,15 +166,3 @@ ISOLATE_DEBUG=1 ./target/debug/isolate -view file.pdf
 
 ---
 
-## Git History
-
-```
-1bc5bfe feat(viewer): PDF & image rendering with zoom controls
-9d8050e feat(viewer): Tauri v2 shell with sandboxed file loading
-3596c71 chore: add Cargo.lock
-f9390c4 chore: add .gitignore
-66445ff feat(sandbox): bubblewrap orchestration with full namespace isolation
-7f5fc6c feat(core): session manager — lifecycle tracking with JSON persistence
-f1c52fe feat(cli): argument parsing with clap — view, crash, new, list commands
-9502534 feat: project scaffolding — Cargo workspace with cli, core, viewer crates
-```
