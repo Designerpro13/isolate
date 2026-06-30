@@ -61,73 +61,97 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
         eprintln!("[isolate] Cleaned up {} stale session(s)", stale.len());
     }
 
-    // Spawn the sandbox with the viewer (stub: just cat the file for now)
-    let sandbox_file = crate::sandbox::bwrap::BwrapSandbox::sandbox_file_path(file);
-    let config = crate::sandbox::SandboxConfig {
-        file_path: file.to_path_buf(),
-        command: vec!["cat".into(), sandbox_file.to_string_lossy().into()],
-        allow_gui: false, // No GUI needed for cat stub
-        extra_ro_binds: Vec::new(),
-        extra_rw_binds: Vec::new(),
-    };
-
-    if sandbox.is_available() {
-        if verbose {
-            eprintln!("[isolate] Spawning sandbox...");
+    // Locate the viewer binary
+    let viewer_bin = crate::viewer::find_viewer_binary();
+    if verbose {
+        match &viewer_bin {
+            Some(p) => eprintln!("[isolate] Viewer binary: {}", p.display()),
+            None => eprintln!("[isolate] Viewer binary not found"),
         }
-
-        let mut child = sandbox.spawn(&config)
-            .context("Failed to spawn sandbox")?;
-        let pid = child.id();
-
-        let session = session_mgr
-            .create_session(file.to_path_buf(), pid, sandbox.name())
-            .context("Failed to create session")?;
-
-        println!(
-            "  Session:  {} (use 'isolate -crash {}' to destroy)",
-            session.id, session.id
-        );
-        println!();
-
-        // Check if LibreOffice is needed
-        if category.needs_libreoffice() {
-            println!("  [INFO] This file type requires LibreOffice for rendering.");
-            println!("         Ensure 'libreoffice' is installed.");
-        }
-
-        println!("  [STUB] Full viewer will be implemented in Task 4.");
-        println!("         Currently showing file via 'cat' in sandbox:");
-        println!("  ─────────────────────────────────────────────────");
-
-        // Wait for the sandbox to finish
-        let status = child.wait().context("Sandbox process error")?;
-        if verbose {
-            eprintln!("[isolate] Sandbox exited with: {}", status);
-        }
-
-        // Mark session as stopped
-        session_mgr.mark_stopped(&session.id)?;
-    } else {
-        // No sandbox available — still create a session for tracking
-        let pid = std::process::id();
-        let session = session_mgr
-            .create_session(file.to_path_buf(), pid, sandbox.name())
-            .context("Failed to create session")?;
-
-        println!(
-            "  Session:  {} (use 'isolate -crash {}' to destroy)",
-            session.id, session.id
-        );
-        println!();
-        println!("  [WARNING] No sandbox! Showing file contents directly:");
-        println!("  ─────────────────────────────────────────────────");
-        // Read and display file directly (unsandboxed fallback)
-        let content = std::fs::read_to_string(file)
-            .unwrap_or_else(|_| "[binary file - cannot display as text]".to_string());
-        println!("{}", content);
     }
 
+    // Check if LibreOffice is needed (conversion implemented in Task 6)
+    if category.needs_libreoffice() {
+        println!("  [INFO] This file type requires LibreOffice for full rendering (Task 6).");
+    }
+
+    if let Some(viewer_bin) = viewer_bin {
+        // Build the viewer launch config
+        let mut config = crate::viewer::build_viewer_config(file, &viewer_bin)
+            .context("Failed to build viewer config")?;
+
+        // Add WebKit support binds
+        config
+            .extra_ro_binds
+            .extend(crate::viewer::webkit_support_binds());
+
+        if sandbox.is_available() {
+            if verbose {
+                eprintln!("[isolate] Launching viewer in sandbox...");
+            }
+
+            let child = sandbox
+                .spawn(&config)
+                .context("Failed to launch viewer in sandbox")?;
+            let pid = child.id();
+
+            let session = session_mgr
+                .create_session(file.to_path_buf(), pid, sandbox.name())
+                .context("Failed to create session")?;
+
+            println!(
+                "  Session:  {} (use 'isolate -crash {}' to destroy)",
+                session.id, session.id
+            );
+            println!();
+            println!("  ✓ Secure viewer launched. The window is sandboxed:");
+            println!("    • Read-only file access");
+            println!("    • No network");
+            println!("    • Isolated process namespace");
+
+            // Detach: don't wait. The viewer runs independently.
+            // The session persists until the window closes or `isolate -crash`.
+            std::mem::forget(child);
+        } else {
+            launch_unsandboxed(file, &viewer_bin, &mut session_mgr)?;
+        }
+    } else {
+        eprintln!();
+        eprintln!("  [ERROR] Viewer binary 'isolate-viewer' not found.");
+        eprintln!("          Build it with: cargo build");
+        eprintln!("          Or set ISOLATE_VIEWER_BIN to its path.");
+        anyhow::bail!("Viewer binary not found");
+    }
+
+    Ok(())
+}
+
+/// Launch the viewer without a sandbox (fallback when bwrap is unavailable).
+/// Passes the file path directly via ISOLATE_FILE.
+fn launch_unsandboxed(
+    file: &Path,
+    viewer_bin: &Path,
+    session_mgr: &mut SessionManager,
+) -> Result<()> {
+    eprintln!();
+    eprintln!("  [WARNING] No sandbox available — launching viewer WITHOUT isolation!");
+
+    let child = std::process::Command::new(viewer_bin)
+        .env("ISOLATE_FILE", file)
+        .spawn()
+        .context("Failed to launch viewer")?;
+    let pid = child.id();
+
+    let session = session_mgr
+        .create_session(file.to_path_buf(), pid, "none (UNSECURED)")
+        .context("Failed to create session")?;
+
+    println!(
+        "  Session:  {} (use 'isolate -crash {}' to destroy)",
+        session.id, session.id
+    );
+
+    std::mem::forget(child);
     Ok(())
 }
 

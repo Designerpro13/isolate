@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Isolate — Secure Viewer</title>
+    <link rel="stylesheet" href="src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Toolbar -->
+      <header id="toolbar">
+        <div class="toolbar-left">
+          <span id="file-name" class="file-name">Loading…</span>
+          <span id="file-badge" class="badge"></span>
+        </div>
+        <div class="toolbar-center">
+          <span id="file-meta" class="file-meta"></span>
+        </div>
+        <div class="toolbar-right">
+          <span class="secure-indicator" title="Running in an isolated sandbox">
+            🔒 Sandboxed
+          </span>
+        </div>
+      </header>
+
+      <!-- Main content area -->
+      <main id="content">
+        <div id="loading" class="loading">
+          <div class="spinner"></div>
+          <p>Loading file securely…</p>
+        </div>
+        <div id="viewer" class="viewer hidden"></div>
+        <div id="error" class="error hidden"></div>
+      </main>
+    </div>
+
+    <script type="module" src="src/main.js"></script>
+  </body>
+</html>

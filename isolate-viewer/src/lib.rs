@@ -1,8 +1,271 @@
-//! Isolate Viewer — Tauri v2 secure file viewer window.
+//! Isolate Viewer — Tauri v2 secure file viewer backend.
 //!
-//! This crate will be implemented in Task 4.
-//! It provides:
-//! - A Tauri webview window for rendering documents
-//! - PDF rendering via pdf.js
-//! - Image, multimedia, and archive viewing
-//! - Toolbar with zoom, copy, navigation controls
+//! Security model:
+//! - The viewer runs INSIDE the sandbox (bwrap/sandbox-exec)
+//! - The target file is mounted read-only at a known path
+//! - The frontend webview can ONLY read the target file via the `load_file` command
+//! - No filesystem write, no network, no shell execution is exposed via IPC
+
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::{Manager, State};
+
+/// Maximum file size we will load into memory for viewing (256 MB).
+const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
+
+/// The path to the file being viewed, set at startup from CLI args.
+struct ViewerState {
+    file_path: Mutex<Option<PathBuf>>,
+}
+
+/// Metadata about the loaded file, returned to the frontend.
+#[derive(Serialize, Clone)]
+struct FileInfo {
+    /// Display name of the file
+    name: String,
+    /// File category (text, pdf, image, etc.)
+    category: String,
+    /// File size in bytes
+    size: u64,
+    /// File extension (lowercase, no dot)
+    extension: String,
+}
+
+/// The content payload sent to the frontend.
+#[derive(Serialize, Clone)]
+struct FileContent {
+    info: FileInfo,
+    /// For text files: the UTF-8 content. For binary: base64-encoded.
+    content: String,
+    /// Whether `content` is base64-encoded (binary) or plain text.
+    is_base64: bool,
+}
+
+/// Categorize a file by extension (mirrors isolate-core's FileCategory).
+fn categorize(ext: &str) -> &'static str {
+    match ext {
+        "txt" | "md" | "markdown" | "csv" | "tsv" | "log" | "json" | "xml" | "yaml" | "yml"
+        | "toml" | "ini" | "cfg" | "conf" | "sh" | "bash" | "py" | "rs" | "js" | "ts" | "html"
+        | "htm" | "css" | "c" | "cpp" | "h" | "java" | "go" | "rb" | "php" | "sql" | "rtf"
+        | "env" => "text",
+        "pdf" => "pdf",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "tiff" | "tif"
+        | "avif" => "image",
+        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" => "office",
+        "odt" | "ods" | "odp" => "opendocument",
+        "mp4" | "webm" | "ogv" | "avi" | "mkv" | "mov" | "mp3" | "ogg" | "wav" | "flac" | "aac"
+        | "m4a" | "opus" => "multimedia",
+        "zip" | "tar" | "gz" | "7z" | "rar" => "archive",
+        _ => "unknown",
+    }
+}
+
+/// Build file metadata from a path.
+fn build_file_info(path: &PathBuf) -> Result<FileInfo, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot read file metadata: {}", e))?;
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    Ok(FileInfo {
+        name,
+        category: categorize(&extension).to_string(),
+        size: metadata.len(),
+        extension,
+    })
+}
+
+/// Tauri command: return metadata about the file being viewed.
+#[tauri::command]
+fn get_file_info(state: State<ViewerState>) -> Result<FileInfo, String> {
+    let guard = state.file_path.lock().map_err(|e| e.to_string())?;
+    let path = guard
+        .as_ref()
+        .ok_or_else(|| "No file loaded".to_string())?;
+    build_file_info(path)
+}
+
+/// Tauri command: load the file content for the frontend.
+///
+/// This is the ONLY way the webview can access file data. It reads exclusively
+/// from the pre-configured file path — the frontend cannot specify an arbitrary path.
+#[tauri::command]
+fn load_file(state: State<ViewerState>) -> Result<FileContent, String> {
+    let guard = state.file_path.lock().map_err(|e| e.to_string())?;
+    let path = guard
+        .as_ref()
+        .ok_or_else(|| "No file loaded".to_string())?;
+
+    let info = build_file_info(path)?;
+
+    if info.size > MAX_FILE_SIZE {
+        return Err(format!(
+            "File too large to view ({} MB). Maximum is {} MB.",
+            info.size / (1024 * 1024),
+            MAX_FILE_SIZE / (1024 * 1024)
+        ));
+    }
+
+    // For text files, read as UTF-8. For binary, base64-encode.
+    let is_text = info.category == "text";
+
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read file: {}", e))?;
+
+    if is_text {
+        match String::from_utf8(bytes.clone()) {
+            Ok(text) => Ok(FileContent {
+                info,
+                content: text,
+                is_base64: false,
+            }),
+            Err(_) => {
+                // Not valid UTF-8 — fall back to base64
+                Ok(FileContent {
+                    info,
+                    content: base64_encode(&bytes),
+                    is_base64: true,
+                })
+            }
+        }
+    } else {
+        Ok(FileContent {
+            info,
+            content: base64_encode(&bytes),
+            is_base64: true,
+        })
+    }
+}
+
+/// Minimal base64 encoder (avoids extra dependency for simple use).
+fn base64_encode(data: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::with_capacity((data.len() + 2) / 3 * 4);
+
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
+
+        result.push(CHARS[((n >> 18) & 63) as usize] as char);
+        result.push(CHARS[((n >> 12) & 63) as usize] as char);
+
+        if chunk.len() > 1 {
+            result.push(CHARS[((n >> 6) & 63) as usize] as char);
+        } else {
+            result.push('=');
+        }
+
+        if chunk.len() > 2 {
+            result.push(CHARS[(n & 63) as usize] as char);
+        } else {
+            result.push('=');
+        }
+    }
+
+    result
+}
+
+/// Determine the file path to view from CLI args or the ISOLATE_FILE env var.
+fn determine_file_path() -> Option<PathBuf> {
+    // Priority 1: ISOLATE_FILE environment variable (set by the sandbox launcher)
+    if let Ok(env_path) = std::env::var("ISOLATE_FILE") {
+        if !env_path.is_empty() {
+            return Some(PathBuf::from(env_path));
+        }
+    }
+
+    // Priority 2: first CLI argument
+    std::env::args().nth(1).map(PathBuf::from)
+}
+
+pub fn run() {
+    let file_path = determine_file_path();
+
+    if file_path.is_none() {
+        eprintln!("[isolate-viewer] No file specified. Set ISOLATE_FILE or pass a path argument.");
+    }
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .manage(ViewerState {
+            file_path: Mutex::new(file_path),
+        })
+        .invoke_handler(tauri::generate_handler![get_file_info, load_file])
+        .setup(|app| {
+            // Set the window title to include the file name
+            let title = {
+                let state: State<ViewerState> = app.state();
+                let guard = state.file_path.lock().ok();
+                guard.and_then(|g| {
+                    g.as_ref().and_then(|path| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|name| format!("Isolate — {}", name))
+                    })
+                })
+            };
+
+            if let Some(title) = title {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_title(&title);
+                }
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Isolate Viewer");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_categorize() {
+        assert_eq!(categorize("txt"), "text");
+        assert_eq!(categorize("pdf"), "pdf");
+        assert_eq!(categorize("png"), "image");
+        assert_eq!(categorize("docx"), "office");
+        assert_eq!(categorize("mp4"), "multimedia");
+        assert_eq!(categorize("zip"), "archive");
+        assert_eq!(categorize("xyz"), "unknown");
+    }
+
+    #[test]
+    fn test_base64_encode() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn test_base64_encode_binary() {
+        // Standard test vector
+        assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
+        assert_eq!(base64_encode(&[0x00, 0x00, 0x00]), "AAAA");
+    }
+}

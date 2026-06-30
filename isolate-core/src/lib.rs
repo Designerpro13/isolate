@@ -12,3 +12,4 @@ pub mod error;
 pub mod sandbox;
 pub mod session;
 pub mod filetype;
+pub mod viewer;

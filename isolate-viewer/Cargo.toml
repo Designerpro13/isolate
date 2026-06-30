@@ -6,5 +6,21 @@ license.workspace = true
 authors.workspace = true
 description = "Tauri v2 secure viewer window for Isolate"
 
+[[bin]]
+name = "isolate-viewer"
+path = "src/main.rs"
+
+[lib]
+name = "isolate_viewer_lib"
+path = "src/lib.rs"
+crate-type = ["lib", "cdylib", "staticlib"]
+
 [dependencies]
-# Tauri dependencies will be added in Task 4
+tauri = { version = "2", features = [] }
+tauri-plugin-shell = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

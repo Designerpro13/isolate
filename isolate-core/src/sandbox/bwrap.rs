@@ -128,6 +128,11 @@ impl BwrapSandbox {
             cmd.arg("--bind").arg(src).arg(dest);
         }
 
+        // Environment variables
+        for (key, val) in &config.env_vars {
+            cmd.arg("--setenv").arg(key).arg(val);
+        }
+
         // The command to execute inside the sandbox
         cmd.arg("--");
         for arg in &config.command {

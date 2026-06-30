@@ -25,6 +25,8 @@ pub struct SandboxConfig {
     pub extra_ro_binds: Vec<(String, String)>,
     /// Additional writable bind mounts (source, dest) — use sparingly.
     pub extra_rw_binds: Vec<(String, String)>,
+    /// Environment variables to set inside the sandbox (key, value).
+    pub env_vars: Vec<(String, String)>,
 }
 
 impl SandboxConfig {
@@ -36,6 +38,7 @@ impl SandboxConfig {
             allow_gui: true,
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
+            env_vars: Vec::new(),
         }
     }
 }
@@ -83,6 +86,9 @@ impl Sandbox for NoopSandbox {
         let mut cmd = std::process::Command::new(&config.command[0]);
         if config.command.len() > 1 {
             cmd.args(&config.command[1..]);
+        }
+        for (key, val) in &config.env_vars {
+            cmd.env(key, val);
         }
         let child = cmd.spawn()?;
         Ok(child)
