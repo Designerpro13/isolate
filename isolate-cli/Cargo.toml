@@ -1,0 +1,16 @@
+[package]
+name = "isolate-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CLI interface for Isolate — secure, disposable file viewer"
+
+[[bin]]
+name = "isolate"
+path = "src/main.rs"
+
+[dependencies]
+isolate-core = { path = "../isolate-core" }
+clap = { version = "4.5.17", features = ["derive"] }
+anyhow = { workspace = true }

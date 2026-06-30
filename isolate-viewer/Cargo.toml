@@ -1,0 +1,10 @@
+[package]
+name = "isolate-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tauri v2 secure viewer window for Isolate"
+
+[dependencies]
+# Tauri dependencies will be added in Task 4
