@@ -5,7 +5,8 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
+license-file = "LICENSE"
 authors = ["Isolate Contributors"]
 description = "A secure, disposable, read-only file viewer for untrusted files"
 
