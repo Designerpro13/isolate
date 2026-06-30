@@ -8,48 +8,59 @@ Isolate opens files (email attachments, downloads, etc.) inside a sandboxed envi
 - **No persistence** — sandbox is destroyed after viewing
 - **Process isolation** — isolated PID/IPC/UTS namespaces
 
+> **Status:** In active development — 5 of 12 tasks complete. Text, PDF, and image
+> viewing work end-to-end inside the bubblewrap sandbox. See [PROGRESS.md](PROGRESS.md)
+> for the full breakdown and what's next.
+
 ## Installation
 
 ### Prerequisites
 
-- **Rust** (1.70+)
+- **Rust** (1.70+) and `cargo-tauri` 2.x (`cargo install tauri-cli --version "^2"`)
 - **Bubblewrap** (Linux): `sudo apt install bubblewrap`
-- **LibreOffice** (for Office documents): `sudo apt install libreoffice`
+- **WebKitGTK / GTK3** (Tauri runtime): `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev`
+- **LibreOffice** (for Office documents — Task 6): `sudo apt install libreoffice`
 - **ClamAV** (optional, for v1.5 AV scanning): `sudo apt install clamav`
 
-### Build
+### Build & Test
 
 ```bash
-cargo install --path isolate-cli
+cd isolate
+cargo build      # builds isolate CLI, core library, and the Tauri viewer
+cargo test       # 35 tests (sandbox isolation, session lifecycle, rendering)
 ```
 
 ## Usage
 
 ```bash
 # Open a file in the secure viewer
-isolate -view ./document.pdf
+./target/debug/isolate -view ./document.pdf
 
-# Open the GUI launcher (drag-and-drop)
-isolate -new
+# List active sessions (ID, file, PID, status, uptime, sandbox backend)
+./target/debug/isolate -list
 
-# List active sessions
-isolate -list
+# Destroy a viewing session (by ID, filename, or PID)
+./target/debug/isolate -crash <session-id>
 
-# Destroy a viewing session
-isolate -crash <session-id>
+# Open the GUI launcher (drag-and-drop) — STUB, Task 9
+./target/debug/isolate -new
+
+# Verbose / debug
+./target/debug/isolate -v -view ./file.pdf
+ISOLATE_DEBUG=1 ./target/debug/isolate -view ./file.pdf   # forwards WebView console to stderr
 ```
 
 ## Supported File Types
 
-| Category | Extensions |
-|----------|-----------|
-| Plain Text | .txt, .md, .csv, .json, .xml, .yaml, .py, .rs, .js, .html, ... |
-| PDF | .pdf |
-| Images | .png, .jpg, .gif, .svg, .webp, .bmp, .ico, .tiff |
-| MS Office | .doc, .docx, .xls, .xlsx, .ppt, .pptx |
-| OpenDocument | .odt, .ods, .odp |
-| Multimedia | .mp4, .webm, .mp3, .ogg, .wav, .flac |
-| Archives | .zip, .tar, .gz, .7z, .rar |
+| Category | Extensions | Status |
+|----------|-----------|--------|
+| Plain Text | .txt, .md, .csv, .json, .xml, .yaml, .py, .rs, .js, .html, ... | ✅ Working |
+| PDF | .pdf | ✅ Working |
+| Images | .png, .jpg, .gif, .svg, .webp, .bmp, .ico, .tiff | ✅ Working |
+| MS Office | .doc, .docx, .xls, .xlsx, .ppt, .pptx | ⬜ Task 6 |
+| OpenDocument | .odt, .ods, .odp | ⬜ Task 6 |
+| Multimedia | .mp4, .webm, .mp3, .ogg, .wav, .flac | ⬜ Task 7 |
+| Archives | .zip, .tar, .gz, .7z, .rar | ⬜ Task 7 |
 
 ## Architecture
 
@@ -58,16 +69,15 @@ Host System
 ├── isolate CLI (argument parsing, session management)
 ├── Session Manager (tracks active viewers)
 └── Sandbox Boundary ═══════════════════════════
-    ├── Bubblewrap (Linux) / sandbox-exec (macOS)
-    ├── LibreOffice Headless (document conversion)
+    ├── Bubblewrap (Linux) / sandbox-exec (macOS — Task 10)
+    ├── LibreOffice Headless (document conversion — Task 6)
     └── Tauri Viewer (webview rendering)
-        ├── pdf.js (PDF)
-        ├── mammoth.js (DOCX)
-        ├── SheetJS (XLSX)
-        └── HTML5 media (video/audio)
+        ├── pdf.js (PDF)              ✅ vendored, offline
+        ├── image renderer            ✅
+        └── HTML5 media / ZIP tree    ⬜ Task 7
 ```
 
-## v1.5 Features (Planned)
+## v1.5 Features (Planned — Task 11)
 
 - **AV Scanning**: Scan files via ClamAV (local) or VirusTotal (API upload)
 - Triggered explicitly from the viewer UI
