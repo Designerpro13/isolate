@@ -14,10 +14,26 @@
           <span id="file-name" class="file-name">Loading…</span>
           <span id="file-badge" class="badge"></span>
         </div>
+
         <div class="toolbar-center">
-          <span id="file-meta" class="file-meta"></span>
+          <!-- Zoom controls (shown for pdf/image) -->
+          <div id="zoom-controls" class="control-group hidden">
+            <button id="zoom-out" class="btn" title="Zoom out (Ctrl+-)">−</button>
+            <span id="zoom-level" class="zoom-level">100%</span>
+            <button id="zoom-in" class="btn" title="Zoom in (Ctrl++)">+</button>
+            <button id="zoom-reset" class="btn" title="Reset zoom (Ctrl+0)">Reset</button>
+          </div>
+
+          <!-- Page navigation (shown for pdf) -->
+          <div id="page-controls" class="control-group hidden">
+            <button id="page-prev" class="btn" title="Previous page">‹</button>
+            <span id="page-info" class="page-info">1 / 1</span>
+            <button id="page-next" class="btn" title="Next page">›</button>
+          </div>
         </div>
+
         <div class="toolbar-right">
+          <span id="file-meta" class="file-meta"></span>
           <span class="secure-indicator" title="Running in an isolated sandbox">
             🔒 Sandboxed
           </span>

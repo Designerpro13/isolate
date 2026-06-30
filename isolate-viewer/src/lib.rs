@@ -36,6 +36,8 @@ struct FileInfo {
     size: u64,
     /// File extension (lowercase, no dot)
     extension: String,
+    /// MIME type (for building data URLs in the frontend)
+    mime_type: String,
 }
 
 /// The content payload sent to the frontend.
@@ -67,6 +69,38 @@ fn categorize(ext: &str) -> &'static str {
     }
 }
 
+/// Determine the MIME type from a file extension.
+fn mime_type(ext: &str) -> &'static str {
+    match ext {
+        // Images
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "tiff" | "tif" => "image/tiff",
+        "avif" => "image/avif",
+        // PDF
+        "pdf" => "application/pdf",
+        // Video
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        // Audio
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "aac" | "m4a" => "audio/aac",
+        _ => "application/octet-stream",
+    }
+}
+
 /// Build file metadata from a path.
 fn build_file_info(path: &PathBuf) -> Result<FileInfo, String> {
     let metadata = std::fs::metadata(path)
@@ -88,6 +122,7 @@ fn build_file_info(path: &PathBuf) -> Result<FileInfo, String> {
         name,
         category: categorize(&extension).to_string(),
         size: metadata.len(),
+        mime_type: mime_type(&extension).to_string(),
         extension,
     })
 }
@@ -198,6 +233,13 @@ fn determine_file_path() -> Option<PathBuf> {
     std::env::args().nth(1).map(PathBuf::from)
 }
 
+/// Debug command: forwards WebView console messages to stderr.
+/// Only active when ISOLATE_DEBUG is set (no IPC surface in production).
+#[tauri::command]
+fn debug_log(message: String) {
+    eprintln!("[viewer-console] {}", message);
+}
+
 pub fn run() {
     let file_path = determine_file_path();
 
@@ -205,13 +247,27 @@ pub fn run() {
         eprintln!("[isolate-viewer] No file specified. Set ISOLATE_FILE or pass a path argument.");
     }
 
-    tauri::Builder::default()
+    let debug_mode = std::env::var("ISOLATE_DEBUG").map(|v| v == "1").unwrap_or(false);
+
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .manage(ViewerState {
             file_path: Mutex::new(file_path),
-        })
-        .invoke_handler(tauri::generate_handler![get_file_info, load_file])
-        .setup(|app| {
+        });
+
+    // Register handlers — debug_log only in debug mode to keep IPC minimal.
+    if debug_mode {
+        builder = builder.invoke_handler(tauri::generate_handler![
+            get_file_info,
+            load_file,
+            debug_log
+        ]);
+    } else {
+        builder = builder.invoke_handler(tauri::generate_handler![get_file_info, load_file]);
+    }
+
+    builder
+        .setup(move |app| {
             // Set the window title to include the file name
             let title = {
                 let state: State<ViewerState> = app.state();
@@ -225,9 +281,35 @@ pub fn run() {
                 })
             };
 
-            if let Some(title) = title {
-                if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window("main") {
+                if let Some(title) = title {
                     let _ = window.set_title(&title);
+                }
+
+                // In debug mode, inject a console bridge to forward logs to stderr.
+                if debug_mode {
+                    let _ = window.eval(
+                        r#"
+                        (function() {
+                          const invoke = window.__TAURI__.core.invoke;
+                          ['log', 'warn', 'error', 'info'].forEach(function(level) {
+                            const orig = console[level];
+                            console[level] = function(...args) {
+                              try {
+                                invoke('debug_log', { message: '[' + level + '] ' + args.map(String).join(' ') });
+                              } catch (e) {}
+                              orig.apply(console, args);
+                            };
+                          });
+                          window.addEventListener('error', function(e) {
+                            try { invoke('debug_log', { message: '[uncaught] ' + e.message + ' @ ' + e.filename + ':' + e.lineno }); } catch (_) {}
+                          });
+                          window.addEventListener('unhandledrejection', function(e) {
+                            try { invoke('debug_log', { message: '[promise] ' + String(e.reason) }); } catch (_) {}
+                          });
+                        })();
+                        "#,
+                    );
                 }
             }
             Ok(())
@@ -267,5 +349,17 @@ mod tests {
         // Standard test vector
         assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
         assert_eq!(base64_encode(&[0x00, 0x00, 0x00]), "AAAA");
+    }
+
+    #[test]
+    fn test_mime_type() {
+        assert_eq!(mime_type("png"), "image/png");
+        assert_eq!(mime_type("jpg"), "image/jpeg");
+        assert_eq!(mime_type("jpeg"), "image/jpeg");
+        assert_eq!(mime_type("svg"), "image/svg+xml");
+        assert_eq!(mime_type("pdf"), "application/pdf");
+        assert_eq!(mime_type("mp4"), "video/mp4");
+        assert_eq!(mime_type("mp3"), "audio/mpeg");
+        assert_eq!(mime_type("xyz"), "application/octet-stream");
     }
 }

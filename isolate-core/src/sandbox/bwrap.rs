@@ -115,7 +115,9 @@ impl BwrapSandbox {
 
         // Security hardening
         cmd.arg("--new-session"); // New terminal session
-        cmd.arg("--die-with-parent"); // Kill sandbox if parent dies
+        if config.die_with_parent {
+            cmd.arg("--die-with-parent"); // Kill sandbox if parent dies
+        }
         cmd.arg("--hostname").arg("isolate"); // Fake hostname
 
         // Additional read-only binds

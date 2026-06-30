@@ -1,7 +1,10 @@
-// Isolate Viewer — frontend logic.
+// Isolate Viewer — frontend orchestrator.
 //
 // Loads the file via the Tauri `load_file` IPC command (the only data access
-// available to the webview) and renders it according to its category.
+// available to the webview) and routes it to the appropriate renderer.
+
+import { PdfRenderer } from "./pdf-renderer.js";
+import { ImageRenderer } from "./image-renderer.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -12,7 +15,19 @@ const els = {
   loading: document.getElementById("loading"),
   viewer: document.getElementById("viewer"),
   error: document.getElementById("error"),
+  zoomControls: document.getElementById("zoom-controls"),
+  zoomLevel: document.getElementById("zoom-level"),
+  zoomIn: document.getElementById("zoom-in"),
+  zoomOut: document.getElementById("zoom-out"),
+  zoomReset: document.getElementById("zoom-reset"),
+  pageControls: document.getElementById("page-controls"),
+  pageInfo: document.getElementById("page-info"),
+  pagePrev: document.getElementById("page-prev"),
+  pageNext: document.getElementById("page-next"),
 };
+
+// Active renderer (set based on file category)
+let activeRenderer = null;
 
 /** Format a byte count into a human-readable string. */
 function formatSize(bytes) {
@@ -47,11 +62,13 @@ function renderText(content) {
   pre.className = "text-view";
   pre.textContent = content;
   els.viewer.innerHTML = "";
+  els.viewer.className = "viewer";
   els.viewer.appendChild(pre);
 }
 
 /** Render a placeholder for not-yet-implemented categories. */
 function renderPlaceholder(category) {
+  els.viewer.className = "viewer";
   els.viewer.innerHTML = `
     <div class="text-view" style="color: var(--text-dim); text-align: center; padding-top: 80px;">
       <p style="font-size: 16px; margin-bottom: 8px;">
@@ -70,8 +87,98 @@ function updateToolbar(info) {
   els.fileMeta.textContent = formatSize(info.size);
 }
 
+/** Show zoom controls and wire them to the active renderer. */
+function enableZoomControls() {
+  els.zoomControls.classList.remove("hidden");
+}
+
+/** Show page navigation controls (PDF only). */
+function enablePageControls() {
+  els.pageControls.classList.remove("hidden");
+}
+
+/** Update the zoom level display. */
+function updateZoomDisplay(scale) {
+  els.zoomLevel.textContent = `${Math.round(scale * 100)}%`;
+}
+
+/** Update the page info display. */
+function updatePageDisplay(current, total) {
+  els.pageInfo.textContent = `${current} / ${total}`;
+}
+
+/** Render a PDF document. */
+async function renderPdf(content) {
+  const renderer = new PdfRenderer(els.viewer);
+  activeRenderer = renderer;
+
+  renderer.onStateChange = (state) => {
+    updateZoomDisplay(state.scale);
+    updatePageDisplay(state.currentPage, state.numPages);
+  };
+
+  await renderer.load(content);
+
+  enableZoomControls();
+  enablePageControls();
+
+  els.zoomIn.onclick = () => renderer.zoomIn();
+  els.zoomOut.onclick = () => renderer.zoomOut();
+  els.zoomReset.onclick = () => renderer.resetZoom();
+  els.pagePrev.onclick = () => renderer.prevPage();
+  els.pageNext.onclick = () => renderer.nextPage();
+}
+
+/** Render an image. */
+function renderImage(content, mimeType) {
+  const renderer = new ImageRenderer(els.viewer);
+  activeRenderer = renderer;
+
+  renderer.onStateChange = (state) => {
+    updateZoomDisplay(state.scale);
+  };
+
+  renderer.load(content, mimeType);
+
+  enableZoomControls();
+
+  els.zoomIn.onclick = () => renderer.zoomIn();
+  els.zoomOut.onclick = () => renderer.zoomOut();
+  els.zoomReset.onclick = () => renderer.resetZoom();
+}
+
+/** Set up keyboard shortcuts. */
+function setupKeyboardShortcuts() {
+  window.addEventListener("keydown", (e) => {
+    // Zoom shortcuts (Ctrl/Cmd + +/-/0)
+    if ((e.ctrlKey || e.metaKey) && activeRenderer) {
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        activeRenderer.zoomIn?.();
+      } else if (e.key === "-") {
+        e.preventDefault();
+        activeRenderer.zoomOut?.();
+      } else if (e.key === "0") {
+        e.preventDefault();
+        activeRenderer.resetZoom?.();
+      }
+    }
+
+    // Page navigation (arrow keys for PDF)
+    if (activeRenderer && activeRenderer.nextPage) {
+      if (e.key === "ArrowRight" || e.key === "PageDown") {
+        activeRenderer.nextPage();
+      } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+        activeRenderer.prevPage();
+      }
+    }
+  });
+}
+
 /** Main entry point. */
 async function main() {
+  setupKeyboardShortcuts();
+
   try {
     const data = await invoke("load_file");
     const { info, content, is_base64 } = data;
@@ -82,7 +189,7 @@ async function main() {
     els.loading.classList.add("hidden");
     els.viewer.classList.remove("hidden");
 
-    // Render based on category
+    // Route to the appropriate renderer
     switch (info.category) {
       case "text":
         if (is_base64) {
@@ -91,8 +198,19 @@ async function main() {
           renderText(content);
         }
         break;
+
+      case "pdf":
+        await renderPdf(content);
+        console.log(`RENDER_OK pdf pages=${activeRenderer.numPages}`);
+        break;
+
+      case "image":
+        renderImage(content, info.mime_type);
+        console.log(`RENDER_OK image mime=${info.mime_type}`);
+        break;
+
       default:
-        // PDF, image, office, multimedia, archive — implemented in later tasks
+        // office, multimedia, archive — implemented in later tasks
         renderPlaceholder(info.category);
         break;
     }

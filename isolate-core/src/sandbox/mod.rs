@@ -27,6 +27,9 @@ pub struct SandboxConfig {
     pub extra_rw_binds: Vec<(String, String)>,
     /// Environment variables to set inside the sandbox (key, value).
     pub env_vars: Vec<(String, String)>,
+    /// Whether the sandbox should die when the launching process exits.
+    /// Set to `false` for detached viewers that must persist after the CLI returns.
+    pub die_with_parent: bool,
 }
 
 impl SandboxConfig {
@@ -39,6 +42,7 @@ impl SandboxConfig {
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
             env_vars: Vec::new(),
+            die_with_parent: true,
         }
     }
 }

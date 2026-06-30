@@ -76,6 +76,9 @@ pub fn build_viewer_config(file: &Path, viewer_bin: &Path) -> Result<SandboxConf
         vec![SANDBOX_VIEWER_BIN.to_string()],
     );
     config.allow_gui = true;
+    // The viewer must persist after `isolate -view` returns to the prompt.
+    // Cleanup is handled by the session manager + `isolate -crash`.
+    config.die_with_parent = false;
 
     // Mount the viewer binary read-only inside the sandbox
     config.extra_ro_binds.push((
@@ -98,6 +101,13 @@ pub fn build_viewer_config(file: &Path, viewer_bin: &Path) -> Result<SandboxConf
         "WEBKIT_DISABLE_DMABUF_RENDERER".to_string(),
         "1".to_string(),
     ));
+
+    // Propagate debug flag into the sandbox if set on the host
+    if std::env::var("ISOLATE_DEBUG").map(|v| v == "1").unwrap_or(false) {
+        config
+            .env_vars
+            .push(("ISOLATE_DEBUG".to_string(), "1".to_string()));
+    }
 
     Ok(config)
 }

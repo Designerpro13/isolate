@@ -90,6 +90,45 @@ body {
   font-weight: 600;
 }
 
+/* Control groups (zoom, page nav) */
+.control-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.btn {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 10px;
+  font-size: 14px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 0.12s;
+  min-width: 28px;
+}
+
+.btn:hover {
+  background: var(--border);
+}
+
+.btn:active {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.zoom-level,
+.page-info {
+  font-size: 12px;
+  color: var(--text-dim);
+  min-width: 48px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Content */
 #content {
   flex: 1;
@@ -168,4 +207,76 @@ body {
   color: var(--text-dim);
   font-size: 14px;
   max-width: 480px;
+}
+
+/* PDF rendering */
+.pdf-view {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 20px;
+  background: #0d0d14;
+}
+
+.pdf-page {
+  position: relative;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
+  background: white;
+}
+
+.pdf-page canvas {
+  display: block;
+}
+
+/* Selectable text layer overlaid on the PDF canvas */
+.pdf-text-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  opacity: 0.25;
+  line-height: 1;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.pdf-text-layer span {
+  position: absolute;
+  white-space: pre;
+  color: transparent;
+  transform-origin: 0% 0%;
+  cursor: text;
+}
+
+.pdf-text-layer span::selection {
+  background: var(--accent);
+  color: transparent;
+}
+
+/* Image rendering */
+.image-view {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 20px;
+  background: #0d0d14;
+  min-height: 100%;
+}
+
+.image-wrapper {
+  display: inline-block;
+}
+
+.rendered-image {
+  display: block;
+  image-rendering: auto;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
+  /* Checkered background for transparent images */
+  background-image: linear-gradient(45deg, #2a2a3a 25%, transparent 25%),
+    linear-gradient(-45deg, #2a2a3a 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #2a2a3a 75%),
+    linear-gradient(-45deg, transparent 75%, #2a2a3a 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
 }
