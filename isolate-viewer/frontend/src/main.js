@@ -80,6 +80,72 @@ function renderPlaceholder(category) {
   `;
 }
 
+/**
+ * Show a conversion-in-progress indicator in the viewer area.
+ * Returns the indicator element, or null if it cannot be created/appended (Req 2.5).
+ */
+function showConversionIndicator() {
+  if (!els.viewer) {
+    return null;
+  }
+
+  const indicator = document.createElement("div");
+  indicator.className = "conversion-indicator";
+  indicator.innerHTML = `
+    <div class="spinner"></div>
+    <p>Converting document to PDF…</p>
+  `;
+
+  try {
+    els.viewer.innerHTML = "";
+    els.viewer.className = "viewer";
+    els.viewer.appendChild(indicator);
+  } catch (e) {
+    return null;
+  }
+
+  return indicator;
+}
+
+/** Remove the conversion indicator from the viewer. */
+function removeConversionIndicator(indicator) {
+  if (indicator && indicator.parentNode) {
+    indicator.parentNode.removeChild(indicator);
+  }
+}
+
+/**
+ * Render an office/opendocument file by converting it to PDF via LibreOffice.
+ * Shows a conversion indicator, calls the convert_office IPC, and routes
+ * the resulting PDF to the existing PdfRenderer.
+ */
+async function renderOffice() {
+  // Req 2.5: Show conversion indicator; abort if it cannot be displayed
+  const indicator = showConversionIndicator();
+  if (!indicator) {
+    showError("Conversion failed", "Unable to display conversion indicator.");
+    return;
+  }
+
+  try {
+    // Req 2.1: Call convert_office IPC (takes no arguments)
+    const result = await invoke("convert_office");
+
+    // Remove the indicator on success
+    removeConversionIndicator(indicator);
+
+    // Req 2.4: Route the returned PDF to PdfRenderer
+    await renderPdf(result.content);
+    console.log(`RENDER_OK office->pdf pages=${activeRenderer.numPages}`);
+  } catch (err) {
+    // Remove the indicator on error
+    removeConversionIndicator(indicator);
+
+    // Display error via existing showError path
+    showError("Conversion failed", String(err));
+  }
+}
+
 /** Update the toolbar with file metadata. */
 function updateToolbar(info) {
   els.fileName.textContent = info.name;
@@ -222,8 +288,13 @@ async function main() {
         console.log(`RENDER_OK multimedia mime=${info.mime_type}`);
         break;
 
+      case "office":
+      case "opendocument":
+        await renderOffice();
+        break;
+
       default:
-        // office, archive — implemented in later tasks
+        // archive — implemented in later tasks
         renderPlaceholder(info.category);
         break;
     }
