@@ -5,6 +5,7 @@
 
 import { PdfRenderer } from "./pdf-renderer.js";
 import { ImageRenderer } from "./image-renderer.js";
+import { MultimediaRenderer } from "./multimedia-renderer.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -147,6 +148,13 @@ function renderImage(content, mimeType) {
   els.zoomReset.onclick = () => renderer.resetZoom();
 }
 
+/** Render multimedia (audio/video). */
+function renderMultimedia(content, mimeType) {
+  const renderer = new MultimediaRenderer(els.viewer);
+  activeRenderer = renderer;
+  renderer.load(content, mimeType);
+}
+
 /** Set up keyboard shortcuts. */
 function setupKeyboardShortcuts() {
   window.addEventListener("keydown", (e) => {
@@ -209,8 +217,13 @@ async function main() {
         console.log(`RENDER_OK image mime=${info.mime_type}`);
         break;
 
+      case "multimedia":
+        renderMultimedia(content, info.mime_type);
+        console.log(`RENDER_OK multimedia mime=${info.mime_type}`);
+        break;
+
       default:
-        // office, multimedia, archive — implemented in later tasks
+        // office, archive — implemented in later tasks
         renderPlaceholder(info.category);
         break;
     }
