@@ -19,6 +19,13 @@ use uuid::Uuid;
 use crate::config::data_dir;
 use crate::error::IsolateError;
 
+/// Generate a new session ID (first 8 characters of a UUID v4).
+///
+/// This can be called before spawning a sandbox so the ID is known ahead of time.
+pub fn generate_session_id() -> String {
+    Uuid::new_v4().to_string()[..8].to_string()
+}
+
 /// Status of a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionStatus {
@@ -59,7 +66,12 @@ pub struct Session {
 impl Session {
     /// Create a new session (does not persist — call `SessionManager::save` after).
     pub fn new(file_path: PathBuf, pid: u32, sandbox_backend: &str) -> Self {
-        let id = Uuid::new_v4().to_string()[..8].to_string();
+        let id = generate_session_id();
+        Self::with_id(id, file_path, pid, sandbox_backend)
+    }
+
+    /// Create a new session with a pre-generated ID.
+    pub fn with_id(id: String, file_path: PathBuf, pid: u32, sandbox_backend: &str) -> Self {
         let file_name = file_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -163,6 +175,23 @@ impl SessionManager {
         sandbox_backend: &str,
     ) -> Result<Session> {
         let session = Session::new(file_path, pid, sandbox_backend);
+        self.sessions.push(session.clone());
+        self.save()?;
+        Ok(session)
+    }
+
+    /// Register a new session with a pre-generated ID and persist to disk.
+    ///
+    /// Use this when the session ID must be known before spawning (e.g., to pass
+    /// it into the sandbox via an environment variable).
+    pub fn create_session_with_id(
+        &mut self,
+        id: String,
+        file_path: PathBuf,
+        pid: u32,
+        sandbox_backend: &str,
+    ) -> Result<Session> {
+        let session = Session::with_id(id, file_path, pid, sandbox_backend);
         self.sessions.push(session.clone());
         self.save()?;
         Ok(session)

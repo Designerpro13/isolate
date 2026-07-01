@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::filetype::FileCategory;
 use crate::sandbox::detect_sandbox;
-use crate::session::SessionManager;
+use crate::session::{generate_session_id, SessionManager};
 
 /// Handle `isolate -view <file>` command.
 pub fn view(file: &Path, verbose: bool) -> Result<()> {
@@ -90,13 +90,20 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
                 eprintln!("[isolate] Launching viewer in sandbox...");
             }
 
+            // Generate the session ID before spawning so it can be passed into the sandbox
+            let session_id = generate_session_id();
+            config.env_vars.push((
+                "ISOLATE_SESSION_ID".to_string(),
+                session_id.clone(),
+            ));
+
             let child = sandbox
                 .spawn(&config)
                 .context("Failed to launch viewer in sandbox")?;
             let pid = child.id();
 
             let session = session_mgr
-                .create_session(file.to_path_buf(), pid, sandbox.name())
+                .create_session_with_id(session_id, file.to_path_buf(), pid, sandbox.name())
                 .context("Failed to create session")?;
 
             println!(
@@ -136,14 +143,18 @@ fn launch_unsandboxed(
     eprintln!();
     eprintln!("  [WARNING] No sandbox available — launching viewer WITHOUT isolation!");
 
+    // Generate the session ID before spawning so it can be passed into the viewer
+    let session_id = generate_session_id();
+
     let child = std::process::Command::new(viewer_bin)
         .env("ISOLATE_FILE", file)
+        .env("ISOLATE_SESSION_ID", &session_id)
         .spawn()
         .context("Failed to launch viewer")?;
     let pid = child.id();
 
     let session = session_mgr
-        .create_session(file.to_path_buf(), pid, "none (UNSECURED)")
+        .create_session_with_id(session_id, file.to_path_buf(), pid, "none (UNSECURED)")
         .context("Failed to create session")?;
 
     println!(

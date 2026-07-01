@@ -597,7 +597,7 @@ pub fn run() {
 
     builder
         .setup(move |app| {
-            // Set the window title to include the file name
+            // Set the window title to include the file name and session ID
             let title = {
                 let state: State<ViewerState> = app.state();
                 let guard = state.file_path.lock().ok();
@@ -605,7 +605,14 @@ pub fn run() {
                     g.as_ref().and_then(|path| {
                         path.file_name()
                             .and_then(|n| n.to_str())
-                            .map(|name| format!("Isolate — {}", name))
+                            .map(|name| {
+                                let base = format!("Isolate — {}", name);
+                                // Append session ID if available (Req 5.2)
+                                match std::env::var("ISOLATE_SESSION_ID") {
+                                    Ok(sid) if !sid.is_empty() => format!("{} [{}]", base, sid),
+                                    _ => base,
+                                }
+                            })
                     })
                 })
             };
