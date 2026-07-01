@@ -43,6 +43,13 @@ pub enum Command {
     /// List all active viewing sessions
     #[command(name = "-list", visible_alias = "list")]
     List,
+
+    /// Scan a file for malware using the configured AV engine
+    #[command(name = "-scan", visible_alias = "scan")]
+    Scan {
+        /// Path to the file to scan
+        file: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -62,5 +69,11 @@ fn main() -> Result<()> {
         Command::Crash { target } => commands::crash(&target, cli.verbose),
         Command::New => commands::new_gui(cli.verbose),
         Command::List => commands::list(cli.verbose),
+        Command::Scan { file } => {
+            let file = file
+                .canonicalize()
+                .with_context(|| format!("File not found: {}", file.display()))?;
+            commands::scan_file(&file, cli.verbose)
+        }
     }
 }
