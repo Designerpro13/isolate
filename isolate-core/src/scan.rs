@@ -1,12 +1,14 @@
 //! On-demand AV scanning — host-side only, treats files as opaque bytes.
 //!
 //! Dispatches on the configured scanner (`config.av_scanner`):
-//! - `"clamav"` → local ClamAV engine via `clamscan`
+//! - `"clamav"` → local ClamAV engine via `clamdscan` (preferred) or `clamscan` (fallback)
 //! - `"virustotal"` → VirusTotal API (requires API key in Config)
 
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use sha2::{Digest, Sha256};
 use serde::Serialize;
 
 use crate::config::Config;
@@ -28,7 +30,7 @@ pub struct ScanVerdict {
     pub detail: String,
 }
 
-/// Pure mapper: `clamscan` exit code + stdout → verdict.
+/// Pure mapper: `clamscan`/`clamdscan` exit code + stdout → verdict.
 ///
 /// ClamAV exit codes:
 /// - 0 = no virus found (Clean)
@@ -94,14 +96,45 @@ pub fn scan(path: &Path, config: &Config) -> Result<ScanVerdict, IsolateError> {
     }
 }
 
-/// Scan using the local ClamAV engine (`clamscan`).
+/// Scan using the local ClamAV engine.
+///
+/// Tries `clamdscan` first (faster, uses the clamd daemon). If the daemon
+/// is not running (exit code 2 with "Could not connect" or "Can't initialize"),
+/// falls back to `clamscan`. Returns `ScanError` if neither is available.
 fn scan_clamav(path: &Path) -> Result<ScanVerdict, IsolateError> {
+    // Try clamdscan first (daemon mode, faster)
+    match Command::new("clamdscan")
+        .arg("--no-summary")
+        .arg(path)
+        .output()
+    {
+        Ok(output) => {
+            let code = output.status.code().unwrap_or(2);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            // Exit code 2 with daemon connection errors means we should fall back
+            if code == 2 && is_daemon_unavailable(&stdout, &stderr) {
+                // Fall through to clamscan
+            } else {
+                return Ok(clamav_verdict_from_exit(code, &stdout));
+            }
+        }
+        Err(_) => {
+            // clamdscan binary not found, fall through to clamscan
+        }
+    }
+
+    // Fallback: try clamscan (standalone scanner, slower)
     let output = Command::new("clamscan")
         .arg("--no-summary")
         .arg(path)
         .output()
         .map_err(|e| {
-            IsolateError::ScanError(format!("Failed to run clamscan: {}. Is ClamAV installed?", e))
+            IsolateError::ScanError(format!(
+                "Failed to run clamscan: {}. Is ClamAV installed?",
+                e
+            ))
         })?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -110,16 +143,116 @@ fn scan_clamav(path: &Path) -> Result<ScanVerdict, IsolateError> {
     Ok(clamav_verdict_from_exit(code, &stdout))
 }
 
-/// Scan using the VirusTotal API.
+/// Check whether clamdscan output indicates the daemon is unavailable.
+fn is_daemon_unavailable(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{}{}", stdout, stderr);
+    combined.contains("Could not connect")
+        || combined.contains("Can't initialize")
+        || combined.contains("ERROR: Could not lookup")
+        || combined.contains("Connection refused")
+}
+
+/// Scan using the VirusTotal v3 API.
 ///
-/// This is a stub — full implementation will perform an HTTP request to the
-/// VirusTotal v3 API with the configured API key.
-fn scan_virustotal(_path: &Path, _api_key: &str) -> Result<ScanVerdict, IsolateError> {
-    // Stub: VirusTotal integration requires HTTP client (e.g., reqwest).
-    // For now, report as unavailable until the HTTP engine is wired in.
-    Err(IsolateError::ScanError(
-        "VirusTotal scanning is not yet implemented".to_string(),
-    ))
+/// Computes the SHA-256 hash of the file (read as opaque bytes, satisfying
+/// Req 8.7), then queries VirusTotal for an existing analysis report.
+fn scan_virustotal(path: &Path, api_key: &str) -> Result<ScanVerdict, IsolateError> {
+    // Read file as opaque bytes and compute SHA-256 hash
+    let file_bytes = fs::read(path).map_err(|e| {
+        IsolateError::ScanError(format!("Failed to read file for hashing: {}", e))
+    })?;
+
+    let hash = compute_sha256(&file_bytes);
+
+    // Query VirusTotal v3 API for existing analysis
+    let url = format!("https://www.virustotal.com/api/v3/files/{}", hash);
+
+    let response = ureq::get(&url)
+        .set("x-apikey", api_key)
+        .call();
+
+    match response {
+        Ok(resp) => {
+            let body: serde_json::Value = resp.into_json().map_err(|e| {
+                IsolateError::ScanError(format!("Failed to parse VirusTotal response: {}", e))
+            })?;
+
+            parse_virustotal_verdict(&body)
+        }
+        Err(ureq::Error::Status(404, _)) => {
+            // File not found in VirusTotal database
+            Ok(ScanVerdict {
+                status: ScanStatus::Error,
+                engine: "virustotal".to_string(),
+                detail: "File not in VirusTotal database".to_string(),
+            })
+        }
+        Err(e) => Err(IsolateError::ScanError(format!(
+            "VirusTotal API request failed: {}",
+            e
+        ))),
+    }
+}
+
+/// Compute the SHA-256 hash of a byte slice, returning a lowercase hex string.
+fn compute_sha256(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let result = hasher.finalize();
+    hex_encode(&result)
+}
+
+/// Encode bytes as a lowercase hex string.
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Parse the VirusTotal v3 API response into a ScanVerdict.
+///
+/// Expected JSON structure:
+/// ```json
+/// {
+///   "data": {
+///     "attributes": {
+///       "last_analysis_stats": {
+///         "malicious": 0,
+///         "suspicious": 0,
+///         "undetected": 60,
+///         ...
+///       }
+///     }
+///   }
+/// }
+/// ```
+fn parse_virustotal_verdict(body: &serde_json::Value) -> Result<ScanVerdict, IsolateError> {
+    let stats = body
+        .get("data")
+        .and_then(|d| d.get("attributes"))
+        .and_then(|a| a.get("last_analysis_stats"))
+        .ok_or_else(|| {
+            IsolateError::ScanError(
+                "Unexpected VirusTotal response format: missing last_analysis_stats".to_string(),
+            )
+        })?;
+
+    let malicious = stats
+        .get("malicious")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    if malicious > 0 {
+        Ok(ScanVerdict {
+            status: ScanStatus::Infected,
+            engine: "virustotal".to_string(),
+            detail: format!("{} engine(s) detected this file as malicious", malicious),
+        })
+    } else {
+        Ok(ScanVerdict {
+            status: ScanStatus::Clean,
+            engine: "virustotal".to_string(),
+            detail: "No threats detected".to_string(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -223,5 +356,116 @@ mod tests {
         // For a path with colons, we accept that the detail may include path fragments
         // The important thing is the status is correctly Infected
         assert!(!verdict.detail.is_empty());
+    }
+
+    #[test]
+    fn test_is_daemon_unavailable_connect_error() {
+        assert!(is_daemon_unavailable(
+            "",
+            "ERROR: Could not connect to clamd"
+        ));
+    }
+
+    #[test]
+    fn test_is_daemon_unavailable_init_error() {
+        assert!(is_daemon_unavailable(
+            "Can't initialize the virus database",
+            ""
+        ));
+    }
+
+    #[test]
+    fn test_is_daemon_unavailable_connection_refused() {
+        assert!(is_daemon_unavailable("", "Connection refused"));
+    }
+
+    #[test]
+    fn test_is_daemon_unavailable_normal_output() {
+        assert!(!is_daemon_unavailable("/tmp/file.pdf: OK\n", ""));
+    }
+
+    #[test]
+    fn test_compute_sha256() {
+        // SHA-256 of empty input
+        let hash = compute_sha256(b"");
+        assert_eq!(
+            hash,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn test_compute_sha256_known_value() {
+        // SHA-256 of "hello"
+        let hash = compute_sha256(b"hello");
+        assert_eq!(
+            hash,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+    }
+
+    #[test]
+    fn test_parse_virustotal_verdict_clean() {
+        let body = serde_json::json!({
+            "data": {
+                "attributes": {
+                    "last_analysis_stats": {
+                        "malicious": 0,
+                        "suspicious": 0,
+                        "undetected": 60,
+                        "harmless": 5
+                    }
+                }
+            }
+        });
+        let verdict = parse_virustotal_verdict(&body).unwrap();
+        assert_eq!(verdict.status, ScanStatus::Clean);
+        assert_eq!(verdict.engine, "virustotal");
+        assert_eq!(verdict.detail, "No threats detected");
+    }
+
+    #[test]
+    fn test_parse_virustotal_verdict_infected() {
+        let body = serde_json::json!({
+            "data": {
+                "attributes": {
+                    "last_analysis_stats": {
+                        "malicious": 12,
+                        "suspicious": 3,
+                        "undetected": 45,
+                        "harmless": 5
+                    }
+                }
+            }
+        });
+        let verdict = parse_virustotal_verdict(&body).unwrap();
+        assert_eq!(verdict.status, ScanStatus::Infected);
+        assert_eq!(verdict.engine, "virustotal");
+        assert!(verdict.detail.contains("12"));
+        assert!(verdict.detail.contains("malicious"));
+    }
+
+    #[test]
+    fn test_parse_virustotal_verdict_missing_stats() {
+        let body = serde_json::json!({
+            "data": {
+                "attributes": {}
+            }
+        });
+        let result = parse_virustotal_verdict(&body);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_virustotal_verdict_empty_response() {
+        let body = serde_json::json!({});
+        let result = parse_virustotal_verdict(&body);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_hex_encode() {
+        assert_eq!(hex_encode(&[0x00, 0xff, 0xab, 0x12]), "00ffab12");
+        assert_eq!(hex_encode(&[]), "");
     }
 }
