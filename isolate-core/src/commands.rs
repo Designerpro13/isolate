@@ -29,11 +29,24 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
     }
 
     if !sandbox.is_available() {
-        eprintln!(
-            "[WARNING] Sandbox backend '{}' is not available. Install it for secure viewing.",
-            sandbox.name()
-        );
-        eprintln!("[WARNING] Continuing without sandbox isolation!");
+        // On macOS, refuse to launch without sandbox isolation (Req 7.5).
+        // There is no unsandboxed fallback on macOS.
+        #[cfg(target_os = "macos")]
+        {
+            anyhow::bail!(
+                "sandbox-exec is not available on this system. \
+                 Cannot launch viewer without isolation on macOS."
+            );
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            eprintln!(
+                "[WARNING] Sandbox backend '{}' is not available. Install it for secure viewing.",
+                sandbox.name()
+            );
+            eprintln!("[WARNING] Continuing without sandbox isolation!");
+        }
     }
 
     // For now, we'll launch the viewer directly.
