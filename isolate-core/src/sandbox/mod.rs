@@ -2,10 +2,9 @@
 //!
 //! Provides a `Sandbox` trait with platform-specific implementations:
 //! - `BwrapSandbox` for Linux (bubblewrap)
-//! - `MacOsSandbox` for macOS (sandbox-exec) — future implementation
+//! - `SandboxExecBackend` for macOS (sandbox-exec / SBPL)
 
 pub mod bwrap;
-#[cfg(target_os = "macos")]
 pub mod macos;
 
 use anyhow::Result;
@@ -71,7 +70,7 @@ pub fn detect_sandbox() -> Box<dyn Sandbox> {
 
     #[cfg(target_os = "macos")]
     {
-        let macos = macos::MacOsSandbox::new();
+        let macos = macos::SandboxExecBackend::new();
         if macos.is_available() {
             return Box::new(macos);
         }
