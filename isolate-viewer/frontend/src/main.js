@@ -29,6 +29,7 @@ const els = {
   pageInfo: document.getElementById("page-info"),
   pagePrev: document.getElementById("page-prev"),
   pageNext: document.getElementById("page-next"),
+  copyControls: document.getElementById("copy-controls"),
   copyBtn: document.getElementById("copy-btn"),
 };
 
@@ -159,6 +160,13 @@ function updateToolbar(info) {
   els.fileMeta.textContent = formatSize(info.size);
 }
 
+/** Hide all toolbar controls (zoom, page, copy). Called before rendering. */
+function hideAllControls() {
+  els.zoomControls.classList.add("hidden");
+  els.pageControls.classList.add("hidden");
+  els.copyControls.classList.add("hidden");
+}
+
 /** Show zoom controls and wire them to the active renderer. */
 function enableZoomControls() {
   els.zoomControls.classList.remove("hidden");
@@ -167,6 +175,11 @@ function enableZoomControls() {
 /** Show page navigation controls (PDF only). */
 function enablePageControls() {
   els.pageControls.classList.remove("hidden");
+}
+
+/** Show copy controls (for text and pdf where content is selectable). */
+function enableCopyControls() {
+  els.copyControls.classList.remove("hidden");
 }
 
 /** Update the zoom level display. */
@@ -193,6 +206,7 @@ async function renderPdf(content) {
 
   enableZoomControls();
   enablePageControls();
+  enableCopyControls();
 
   els.zoomIn.onclick = () => renderer.zoomIn();
   els.zoomOut.onclick = () => renderer.zoomOut();
@@ -247,25 +261,30 @@ function setupKeyboardShortcuts() {
       return;
     }
 
-    // Zoom shortcuts (Ctrl/Cmd + +/-/0)
+    // Zoom shortcuts (Ctrl/Cmd + +/-/0): only when renderer supports zoom
     if ((e.ctrlKey || e.metaKey) && activeRenderer) {
-      if (e.key === "+" || e.key === "=") {
+      if ((e.key === "+" || e.key === "=") && activeRenderer.zoomIn) {
         e.preventDefault();
-        activeRenderer.zoomIn?.();
-      } else if (e.key === "-") {
+        activeRenderer.zoomIn();
+        return;
+      } else if (e.key === "-" && activeRenderer.zoomOut) {
         e.preventDefault();
-        activeRenderer.zoomOut?.();
-      } else if (e.key === "0") {
+        activeRenderer.zoomOut();
+        return;
+      } else if (e.key === "0" && activeRenderer.resetZoom) {
         e.preventDefault();
-        activeRenderer.resetZoom?.();
+        activeRenderer.resetZoom();
+        return;
       }
     }
 
-    // Page navigation (arrow keys for PDF)
-    if (activeRenderer && activeRenderer.nextPage) {
+    // Page navigation (arrow keys / PageDown/Up): only when renderer supports pagination
+    if (activeRenderer && activeRenderer.nextPage && activeRenderer.prevPage) {
       if (e.key === "ArrowRight" || e.key === "PageDown") {
+        e.preventDefault();
         activeRenderer.nextPage();
       } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+        e.preventDefault();
         activeRenderer.prevPage();
       }
     }
@@ -309,6 +328,9 @@ async function main() {
     els.loading.classList.add("hidden");
     els.viewer.classList.remove("hidden");
 
+    // Hide all controls before rendering; each renderer enables what it needs
+    hideAllControls();
+
     // Route to the appropriate renderer
     switch (info.category) {
       case "text":
@@ -317,6 +339,7 @@ async function main() {
         } else {
           renderText(content);
         }
+        enableCopyControls();
         break;
 
       case "pdf":
