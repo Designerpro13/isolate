@@ -225,6 +225,13 @@ fn base64_encode(data: &[u8]) -> String {
     result
 }
 
+/// Check whether the viewer is launched in launcher mode (`ISOLATE_LAUNCHER=1`).
+fn is_launcher_mode() -> bool {
+    std::env::var("ISOLATE_LAUNCHER")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
 /// Determine the file path to view from CLI args or the ISOLATE_FILE env var.
 fn determine_file_path() -> Option<PathBuf> {
     // Priority 1: ISOLATE_FILE environment variable (set by the sandbox launcher)
@@ -560,9 +567,14 @@ fn debug_log(message: String) {
 }
 
 pub fn run() {
-    let file_path = determine_file_path();
+    let launcher_mode = is_launcher_mode();
+    let file_path = if launcher_mode {
+        None // Launcher mode does not load a file
+    } else {
+        determine_file_path()
+    };
 
-    if file_path.is_none() {
+    if !launcher_mode && file_path.is_none() {
         eprintln!("[isolate-viewer] No file specified. Set ISOLATE_FILE or pass a path argument.");
     }
 
@@ -597,29 +609,34 @@ pub fn run() {
 
     builder
         .setup(move |app| {
-            // Set the window title to include the file name and session ID
-            let title = {
-                let state: State<ViewerState> = app.state();
-                let guard = state.file_path.lock().ok();
-                guard.and_then(|g| {
-                    g.as_ref().and_then(|path| {
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|name| {
-                                let base = format!("Isolate — {}", name);
-                                // Append session ID if available (Req 5.2)
-                                match std::env::var("ISOLATE_SESSION_ID") {
-                                    Ok(sid) if !sid.is_empty() => format!("{} [{}]", base, sid),
-                                    _ => base,
-                                }
-                            })
-                    })
-                })
-            };
-
             if let Some(window) = app.get_webview_window("main") {
-                if let Some(title) = title {
-                    let _ = window.set_title(&title);
+                if launcher_mode {
+                    // Launcher mode: set a distinct title
+                    let _ = window.set_title("Isolate — Launcher");
+                } else {
+                    // Viewer mode: set the window title to include file name + session ID
+                    let title = {
+                        let state: State<ViewerState> = app.state();
+                        let guard = state.file_path.lock().ok();
+                        guard.and_then(|g| {
+                            g.as_ref().and_then(|path| {
+                                path.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|name| {
+                                        let base = format!("Isolate — {}", name);
+                                        // Append session ID if available (Req 5.2)
+                                        match std::env::var("ISOLATE_SESSION_ID") {
+                                            Ok(sid) if !sid.is_empty() => format!("{} [{}]", base, sid),
+                                            _ => base,
+                                        }
+                                    })
+                            })
+                        })
+                    };
+
+                    if let Some(title) = title {
+                        let _ = window.set_title(&title);
+                    }
                 }
 
                 // In debug mode, inject a console bridge to forward logs to stderr.
@@ -646,6 +663,11 @@ pub fn run() {
                         })();
                         "#,
                     );
+                }
+
+                // In launcher mode, inject a global flag so the frontend can detect it.
+                if launcher_mode {
+                    let _ = window.eval("window.__ISOLATE_LAUNCHER__ = true;");
                 }
             }
             Ok(())

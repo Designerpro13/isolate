@@ -313,10 +313,65 @@ function setupCopyButton() {
   }
 }
 
+/** Render the launcher UI (placeholder for drag-and-drop, file picker, session list). */
+function renderLauncher() {
+  // Hide loading, show viewer
+  els.loading.classList.add("hidden");
+  els.viewer.classList.remove("hidden");
+
+  // Hide all toolbar controls — launcher doesn't need them
+  hideAllControls();
+
+  // Update toolbar for launcher mode
+  els.fileName.textContent = "Isolate Launcher";
+  els.fileBadge.textContent = "";
+  els.fileMeta.textContent = "";
+
+  // Hide the sandbox indicator — launcher runs unsandboxed (it shows no untrusted content)
+  const secureIndicator = document.querySelector(".secure-indicator");
+  if (secureIndicator) {
+    secureIndicator.style.display = "none";
+  }
+
+  // Render a basic launcher placeholder UI
+  els.viewer.className = "viewer launcher-view";
+  els.viewer.innerHTML = `
+    <div class="launcher-container">
+      <div class="launcher-header">
+        <h1>Isolate</h1>
+        <p class="launcher-subtitle">Secure, disposable file viewer</p>
+      </div>
+
+      <div class="launcher-drop-zone" id="launcher-drop-zone">
+        <div class="drop-icon">📂</div>
+        <p class="drop-text">Drop a file here to open it securely</p>
+        <p class="drop-hint">or use the file picker below</p>
+      </div>
+
+      <div class="launcher-actions">
+        <button class="launcher-btn" id="launcher-pick-file">Open File…</button>
+      </div>
+
+      <div class="launcher-sessions">
+        <h2>Active Sessions</h2>
+        <div id="session-list" class="session-list">
+          <p class="session-empty">No active sessions</p>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 /** Main entry point. */
 async function main() {
   setupKeyboardShortcuts();
   setupCopyButton();
+
+  // Check if we're in launcher mode (flag injected by the backend via window eval)
+  if (window.__ISOLATE_LAUNCHER__) {
+    renderLauncher();
+    return;
+  }
 
   try {
     const data = await invoke("load_file");
