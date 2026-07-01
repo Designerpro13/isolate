@@ -12,6 +12,7 @@ pub mod config;
 pub mod convert;
 pub mod error;
 pub mod sandbox;
+pub mod scan;
 pub mod session;
 pub mod filetype;
 pub mod viewer;
