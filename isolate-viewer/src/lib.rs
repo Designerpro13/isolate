@@ -570,6 +570,7 @@ pub fn run() {
 
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(ViewerState {
             file_path: Mutex::new(file_path),
         });

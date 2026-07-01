@@ -10,6 +10,9 @@ import { ArchiveRenderer } from "./archive-renderer.js";
 
 const { invoke } = window.__TAURI__.core;
 
+// Tauri clipboard-manager plugin API
+const clipboard = window.__TAURI__.clipboardManager;
+
 const els = {
   fileName: document.getElementById("file-name"),
   fileBadge: document.getElementById("file-badge"),
@@ -26,6 +29,7 @@ const els = {
   pageInfo: document.getElementById("page-info"),
   pagePrev: document.getElementById("page-prev"),
   pageNext: document.getElementById("page-next"),
+  copyBtn: document.getElementById("copy-btn"),
 };
 
 // Active renderer (set based on file category)
@@ -232,6 +236,17 @@ async function renderArchive() {
 /** Set up keyboard shortcuts. */
 function setupKeyboardShortcuts() {
   window.addEventListener("keydown", (e) => {
+    // Copy shortcut (Ctrl/Cmd+C): write selection to clipboard via Tauri plugin
+    if ((e.ctrlKey || e.metaKey) && e.key === "c") {
+      const selection = window.getSelection().toString();
+      if (selection) {
+        e.preventDefault();
+        copyToClipboard(selection);
+      }
+      // If no selection, let the browser handle it (no-op)
+      return;
+    }
+
     // Zoom shortcuts (Ctrl/Cmd + +/-/0)
     if ((e.ctrlKey || e.metaKey) && activeRenderer) {
       if (e.key === "+" || e.key === "=") {
@@ -257,9 +272,32 @@ function setupKeyboardShortcuts() {
   });
 }
 
+/** Copy text to the system clipboard via the Tauri clipboard-manager plugin. */
+async function copyToClipboard(text) {
+  if (!text) return;
+  try {
+    await clipboard.writeText(text);
+  } catch (err) {
+    console.error("Clipboard write failed:", err);
+  }
+}
+
+/** Set up the Copy toolbar button. */
+function setupCopyButton() {
+  if (els.copyBtn) {
+    els.copyBtn.addEventListener("click", () => {
+      const selection = window.getSelection().toString();
+      if (selection) {
+        copyToClipboard(selection);
+      }
+    });
+  }
+}
+
 /** Main entry point. */
 async function main() {
   setupKeyboardShortcuts();
+  setupCopyButton();
 
   try {
     const data = await invoke("load_file");
