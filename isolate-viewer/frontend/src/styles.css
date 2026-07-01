@@ -291,3 +291,152 @@ body {
   background-size: 20px 20px;
   background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
 }
+
+/* Archive view */
+.archive-view {
+  min-height: 100%;
+}
+
+.archive-layout {
+  display: flex;
+  height: 100%;
+  min-height: calc(100vh - var(--toolbar-height));
+}
+
+.archive-tree-panel {
+  width: 320px;
+  min-width: 240px;
+  max-width: 50%;
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+  padding: 8px 0;
+  background: var(--bg-alt);
+}
+
+.archive-preview-panel {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+/* Tree */
+.archive-tree {
+  list-style: none;
+  padding-left: 16px;
+}
+
+.archive-tree-collapsed {
+  display: none;
+}
+
+.archive-entry-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 13px;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.archive-entry-row:hover {
+  background: var(--surface);
+}
+
+.archive-entry-clickable {
+  cursor: pointer;
+}
+
+.archive-entry-clickable:hover {
+  background: var(--border);
+}
+
+.archive-toggle {
+  font-size: 10px;
+  width: 14px;
+  text-align: center;
+  color: var(--text-dim);
+}
+
+.archive-file-icon {
+  font-size: 12px;
+  width: 14px;
+  text-align: center;
+}
+
+.archive-entry-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-dir-name {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.archive-entry-size {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  margin-left: 8px;
+}
+
+/* Preview panel states */
+.archive-preview-placeholder,
+.archive-preview-loading,
+.archive-preview-error,
+.archive-preview-unsupported {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 80px;
+  color: var(--text-dim);
+  text-align: center;
+}
+
+.archive-preview-error {
+  color: var(--error);
+}
+
+.archive-preview-detail {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.archive-preview-text {
+  font-family: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  tab-size: 4;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.archive-preview-image {
+  display: flex;
+  justify-content: center;
+}
+
+.archive-preview-image img {
+  max-width: 100%;
+  max-height: 80vh;
+  object-fit: contain;
+}
+
+.archive-preview-multimedia {
+  display: flex;
+  justify-content: center;
+}
+
+.archive-preview-multimedia video,
+.archive-preview-multimedia audio {
+  max-width: 100%;
+}

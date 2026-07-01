@@ -6,6 +6,7 @@
 import { PdfRenderer } from "./pdf-renderer.js";
 import { ImageRenderer } from "./image-renderer.js";
 import { MultimediaRenderer } from "./multimedia-renderer.js";
+import { ArchiveRenderer } from "./archive-renderer.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -221,6 +222,13 @@ function renderMultimedia(content, mimeType) {
   renderer.load(content, mimeType);
 }
 
+/** Render a ZIP archive tree with per-entry preview. */
+async function renderArchive() {
+  const renderer = new ArchiveRenderer(els.viewer);
+  activeRenderer = renderer;
+  await renderer.load();
+}
+
 /** Set up keyboard shortcuts. */
 function setupKeyboardShortcuts() {
   window.addEventListener("keydown", (e) => {
@@ -293,8 +301,12 @@ async function main() {
         await renderOffice();
         break;
 
+      case "archive":
+        await renderArchive();
+        console.log("RENDER_OK archive");
+        break;
+
       default:
-        // archive — implemented in later tasks
         renderPlaceholder(info.category);
         break;
     }
