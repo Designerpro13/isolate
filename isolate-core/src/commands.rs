@@ -110,9 +110,19 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
                 session_id.clone(),
             ));
 
-            let child = sandbox
-                .spawn(&config)
-                .context("Failed to launch viewer in sandbox")?;
+            // Req 1.7: If the sandbox cannot spawn or isolate required namespaces,
+            // abort the viewing session with an isolation error. There is no
+            // unsandboxed fallback when the sandbox is available but fails to isolate.
+            let child = sandbox.spawn(&config).map_err(|e| {
+                anyhow::anyhow!(
+                    "Isolation error: failed to isolate the viewing session \
+                     (sandbox backend '{}' could not spawn the process). \
+                     Aborting — no unsandboxed fallback is permitted. \
+                     Cause: {}",
+                    sandbox.name(),
+                    e
+                )
+            })?;
             let pid = child.id();
 
             let session = session_mgr
@@ -204,17 +214,44 @@ pub fn crash(target: &str, verbose: bool) -> Result<()> {
 }
 
 /// Handle `isolate -new` command (GUI launcher).
+///
+/// Launches `isolate-viewer` in an unsandboxed launcher mode. The launcher
+/// window shows only Isolate's own UI (drag-and-drop, file picker, session list)
+/// and does NOT display any untrusted content — therefore no sandbox is needed.
+/// The mode is signalled to the viewer via the `ISOLATE_LAUNCHER=1` env var.
 pub fn new_gui(verbose: bool) -> Result<()> {
     if verbose {
         eprintln!("[isolate] Launching GUI launcher...");
+    }
+
+    let viewer_bin = crate::viewer::find_viewer_binary()
+        .context("Could not locate the isolate-viewer binary. Build it with 'cargo build' or set ISOLATE_VIEWER_BIN.")?;
+
+    if verbose {
+        eprintln!("[isolate] Viewer binary: {}", viewer_bin.display());
     }
 
     println!("╭──────────────────────────────────────────────╮");
     println!("│  Isolate — GUI Launcher                      │");
     println!("╰──────────────────────────────────────────────╯");
     println!();
-    println!("  [STUB] GUI launcher will be implemented in Task 9.");
-    println!("         This will open a drag-and-drop Tauri window.");
+
+    let mut child = std::process::Command::new(&viewer_bin)
+        .env("ISOLATE_LAUNCHER", "1")
+        .spawn()
+        .context("Failed to launch GUI launcher")?;
+
+    let pid = child.id();
+    println!("  Launcher PID: {}", pid);
+    println!("  Close the launcher window to return to the terminal.");
+    println!();
+
+    // Wait for the launcher to exit (blocks until the window is closed).
+    let status = child.wait().context("Failed to wait for launcher process")?;
+
+    if verbose {
+        eprintln!("[isolate] Launcher exited with status: {}", status);
+    }
 
     Ok(())
 }
@@ -289,5 +326,58 @@ fn truncate_str(s: &str, max_len: usize) -> String {
         s.to_string()
     } else {
         format!("{}…", &s[..max_len - 1])
+    }
+}
+
+/// Handle `isolate -scan <file>` command.
+pub fn scan_file(file: &Path, verbose: bool) -> Result<()> {
+    if verbose {
+        eprintln!("[isolate] Scanning file: {}", file.display());
+    }
+
+    // Validate file exists
+    if !file.exists() {
+        anyhow::bail!("File not found: {}", file.display());
+    }
+
+    // Load config to get scanner settings
+    let config = crate::config::Config::load()
+        .context("Failed to load configuration")?;
+
+    if verbose {
+        eprintln!("[isolate] AV engine: {}", config.av_scanner);
+    }
+
+    println!("╭──────────────────────────────────────────────╮");
+    println!("│  Isolate — AV Scanner                        │");
+    println!("╰──────────────────────────────────────────────╯");
+    println!();
+    println!("  File:    {}", file.display());
+    println!("  Engine:  {}", config.av_scanner);
+    println!("  Scanning...");
+    println!();
+
+    match crate::scan::scan(file, &config) {
+        Ok(verdict) => {
+            let icon = match verdict.status {
+                crate::scan::ScanStatus::Clean => "✓",
+                crate::scan::ScanStatus::Infected => "✗",
+                crate::scan::ScanStatus::Error => "⚠",
+            };
+            let status_label = match verdict.status {
+                crate::scan::ScanStatus::Clean => "CLEAN",
+                crate::scan::ScanStatus::Infected => "INFECTED",
+                crate::scan::ScanStatus::Error => "ERROR",
+            };
+
+            println!("  {} Verdict: {}", icon, status_label);
+            println!("  Engine:  {}", verdict.engine);
+            println!("  Detail:  {}", verdict.detail);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("  ✗ Scan failed: {}", e);
+            Err(e.into())
+        }
     }
 }
