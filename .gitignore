@@ -5,3 +5,7 @@
 
 # Tauri auto-generated
 isolate-viewer/gen/
+
+# dev files
+.kiro/*
+.vscode/*
