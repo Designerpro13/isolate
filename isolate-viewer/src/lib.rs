@@ -11,11 +11,14 @@
     windows_subsystem = "windows"
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{Manager, State};
+
+use isolate_core::convert::{build_plan, classify_result};
 
 /// Maximum file size we will load into memory for viewing (256 MB).
 const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
@@ -233,6 +236,130 @@ fn determine_file_path() -> Option<PathBuf> {
     std::env::args().nth(1).map(PathBuf::from)
 }
 
+/// Default conversion timeout in seconds (90s).
+const DEFAULT_CONVERSION_TIMEOUT_SECS: u64 = 90;
+
+/// Tauri command: convert an Office/OpenDocument file to PDF using LibreOffice headless.
+///
+/// Takes NO parameters from the frontend (Req 2.9) — reads the file path from ViewerState.
+/// Creates tmpfs profile+output dirs under /tmp, spawns LibreOffice with HOME set,
+/// applies a wall-clock timeout, and returns the PDF as base64 FileContent.
+#[tauri::command]
+fn convert_office(state: State<ViewerState>) -> Result<FileContent, String> {
+    let guard = state.file_path.lock().map_err(|e| e.to_string())?;
+    let file_path = guard
+        .as_ref()
+        .ok_or_else(|| "No file loaded".to_string())?
+        .clone();
+    drop(guard);
+
+    // Resolve LibreOffice binary path from env or default.
+    let lo_path = std::env::var("ISOLATE_LIBREOFFICE_PATH")
+        .unwrap_or_else(|_| "libreoffice".to_string());
+    let lo_path = Path::new(&lo_path);
+
+    // Resolve conversion timeout from env or default.
+    let timeout_secs = std::env::var("ISOLATE_CONVERSION_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CONVERSION_TIMEOUT_SECS);
+    let timeout = Duration::from_secs(timeout_secs);
+
+    // Create tmpfs working directory under /tmp.
+    let tmp_base = PathBuf::from("/tmp");
+    let session_id = format!("isolate-conv-{}", std::process::id());
+    let tmp_dir = tmp_base.join(&session_id);
+
+    let profile_dir = tmp_dir.join("profile");
+    let output_dir = tmp_dir.join("output");
+
+    std::fs::create_dir_all(&profile_dir)
+        .map_err(|e| format!("Failed to create profile dir: {}", e))?;
+    std::fs::create_dir_all(&output_dir)
+        .map_err(|e| format!("Failed to create output dir: {}", e))?;
+
+    // Build the conversion plan from trusted state only.
+    let plan = build_plan(&file_path, &tmp_dir, lo_path);
+
+    // Spawn LibreOffice headless.
+    let mut child = std::process::Command::new(&plan.program)
+        .args(&plan.args)
+        .envs(plan.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            format!("Failed to spawn LibreOffice: {}", e)
+        })?;
+
+    // Wall-clock timeout loop: poll child every 100ms.
+    let start = Instant::now();
+    let poll_interval = Duration::from_millis(100);
+    let mut timed_out = false;
+    let mut exited_ok = false;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exited_ok = status.success();
+                break;
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    // Kill the child on timeout.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(poll_interval);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!("Error waiting for LibreOffice: {}", e));
+            }
+        }
+    }
+
+    // Check if the expected output PDF exists.
+    let output_exists = plan.expected_output.exists();
+
+    // Classify the result using the pure function from isolate-core.
+    classify_result(exited_ok, timed_out, output_exists).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        e.to_string()
+    })?;
+
+    // Read the output PDF and return as base64 FileContent.
+    let pdf_bytes = std::fs::read(&plan.expected_output).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        format!("Failed to read converted PDF: {}", e)
+    })?;
+
+    // Clean up tmpfs working directory.
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let pdf_name = plan
+        .expected_output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output.pdf")
+        .to_string();
+
+    Ok(FileContent {
+        info: FileInfo {
+            name: pdf_name,
+            category: "pdf".to_string(),
+            size: pdf_bytes.len() as u64,
+            extension: "pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+        },
+        content: base64_encode(&pdf_bytes),
+        is_base64: true,
+    })
+}
+
 /// Debug command: forwards WebView console messages to stderr.
 /// Only active when ISOLATE_DEBUG is set (no IPC surface in production).
 #[tauri::command]
@@ -260,10 +387,15 @@ pub fn run() {
         builder = builder.invoke_handler(tauri::generate_handler![
             get_file_info,
             load_file,
+            convert_office,
             debug_log
         ]);
     } else {
-        builder = builder.invoke_handler(tauri::generate_handler![get_file_info, load_file]);
+        builder = builder.invoke_handler(tauri::generate_handler![
+            get_file_info,
+            load_file,
+            convert_office
+        ]);
     }
 
     builder
