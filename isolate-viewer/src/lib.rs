@@ -11,6 +11,7 @@
     windows_subsystem = "windows"
 )]
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{Manager, State};
 
+use isolate_core::archive::ArchiveEntry;
 use isolate_core::convert::{build_plan, classify_result};
 
 /// Maximum file size we will load into memory for viewing (256 MB).
@@ -360,6 +362,196 @@ fn convert_office(state: State<ViewerState>) -> Result<FileContent, String> {
     })
 }
 
+/// Tauri command: list all entries in the loaded ZIP archive.
+///
+/// Fully parses the archive and returns the flat entry list. The frontend uses
+/// `build_tree` logic to render the navigable tree. Returns a descriptive error
+/// if the file cannot be parsed as a valid ZIP (Req 4.4).
+#[tauri::command]
+fn list_archive(state: State<ViewerState>) -> Result<Vec<ArchiveEntry>, String> {
+    let guard = state.file_path.lock().map_err(|e| e.to_string())?;
+    let file_path = guard
+        .as_ref()
+        .ok_or_else(|| "No file loaded".to_string())?
+        .clone();
+    drop(guard);
+
+    let file = std::fs::File::open(&file_path)
+        .map_err(|e| format!("Cannot open archive file: {}", e))?;
+
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Cannot parse ZIP archive: {}", e))?;
+
+    let mut entries = Vec::with_capacity(archive.len());
+
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| {
+            format!("Cannot read archive entry at index {}: {}", i, e)
+        })?;
+
+        let path = entry.name().to_string();
+        let is_dir = entry.is_dir();
+        let size = entry.size();
+
+        let name = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(&path)
+            .to_string();
+
+        entries.push(ArchiveEntry {
+            index: i,
+            path,
+            name,
+            size,
+            is_dir,
+        });
+    }
+
+    Ok(entries)
+}
+
+/// Tauri command: extract a single archive entry by index and return its content.
+///
+/// Extracts exactly the entry at `index` into a tmpfs directory, categorizes it,
+/// and returns the content as `FileContent`. Non-previewable categories return an
+/// unsupported-preview marker (Req 4.5).
+#[tauri::command]
+fn preview_archive_entry(state: State<ViewerState>, index: usize) -> Result<FileContent, String> {
+    let guard = state.file_path.lock().map_err(|e| e.to_string())?;
+    let file_path = guard
+        .as_ref()
+        .ok_or_else(|| "No file loaded".to_string())?
+        .clone();
+    drop(guard);
+
+    let file = std::fs::File::open(&file_path)
+        .map_err(|e| format!("Cannot open archive file: {}", e))?;
+
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Cannot parse ZIP archive: {}", e))?;
+
+    let mut entry = archive.by_index(index).map_err(|e| {
+        format!("Cannot read archive entry at index {}: {}", index, e)
+    })?;
+
+    if entry.is_dir() {
+        return Err("Cannot preview a directory entry".to_string());
+    }
+
+    let entry_name = entry.name().to_string();
+    let extension = Path::new(&entry_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let category = categorize(&extension);
+
+    // For non-previewable categories, return an unsupported-preview marker
+    match category {
+        "archive" | "office" | "opendocument" | "unknown" => {
+            let leaf_name = entry_name
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(&entry_name)
+                .to_string();
+            return Ok(FileContent {
+                info: FileInfo {
+                    name: leaf_name,
+                    category: "unsupported".to_string(),
+                    size: entry.size(),
+                    extension,
+                    mime_type: "application/octet-stream".to_string(),
+                },
+                content: String::new(),
+                is_base64: false,
+            });
+        }
+        _ => {}
+    }
+
+    // Extract entry to tmpfs
+    let tmp_dir = PathBuf::from("/tmp");
+    let extract_dir = tmp_dir.join(format!("isolate-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Failed to create extraction dir: {}", e))?;
+
+    let leaf_name = entry_name
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(&entry_name)
+        .to_string();
+
+    let extract_path = extract_dir.join(&leaf_name);
+
+    // Read the entry content
+    let mut buf = Vec::with_capacity(entry.size() as usize);
+    entry
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read entry content: {}", e))?;
+
+    // Write to tmpfs for consistent handling
+    std::fs::write(&extract_path, &buf)
+        .map_err(|e| format!("Failed to write extracted file: {}", e))?;
+
+    let size = buf.len() as u64;
+    let mime = mime_type(&extension).to_string();
+
+    // Build FileContent based on category
+    let file_content = if category == "text" {
+        match String::from_utf8(buf) {
+            Ok(text) => FileContent {
+                info: FileInfo {
+                    name: leaf_name,
+                    category: category.to_string(),
+                    size,
+                    extension,
+                    mime_type: mime,
+                },
+                content: text,
+                is_base64: false,
+            },
+            Err(e) => {
+                let bytes = e.into_bytes();
+                FileContent {
+                    info: FileInfo {
+                        name: leaf_name,
+                        category: category.to_string(),
+                        size,
+                        extension,
+                        mime_type: mime,
+                    },
+                    content: base64_encode(&bytes),
+                    is_base64: true,
+                }
+            }
+        }
+    } else {
+        // pdf, image, multimedia — base64-encode
+        FileContent {
+            info: FileInfo {
+                name: leaf_name,
+                category: category.to_string(),
+                size,
+                extension,
+                mime_type: mime,
+            },
+            content: base64_encode(&buf),
+            is_base64: true,
+        }
+    };
+
+    // Clean up extracted file
+    let _ = std::fs::remove_file(&extract_path);
+    let _ = std::fs::remove_dir(&extract_dir);
+
+    Ok(file_content)
+}
+
 /// Debug command: forwards WebView console messages to stderr.
 /// Only active when ISOLATE_DEBUG is set (no IPC surface in production).
 #[tauri::command]
@@ -388,13 +580,17 @@ pub fn run() {
             get_file_info,
             load_file,
             convert_office,
+            list_archive,
+            preview_archive_entry,
             debug_log
         ]);
     } else {
         builder = builder.invoke_handler(tauri::generate_handler![
             get_file_info,
             load_file,
-            convert_office
+            convert_office,
+            list_archive,
+            preview_archive_entry
         ]);
     }
 

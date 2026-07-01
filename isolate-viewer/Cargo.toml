@@ -22,6 +22,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 isolate-core = { path = "../isolate-core" }
+zip = "2.2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
