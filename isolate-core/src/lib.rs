@@ -8,6 +8,7 @@
 
 pub mod commands;
 pub mod config;
+pub mod convert;
 pub mod error;
 pub mod sandbox;
 pub mod session;
