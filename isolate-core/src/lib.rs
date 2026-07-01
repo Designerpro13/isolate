@@ -6,6 +6,7 @@
 //! - File type detection and routing
 //! - Configuration management
 
+pub mod archive;
 pub mod commands;
 pub mod config;
 pub mod convert;
