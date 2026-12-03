@@ -6,6 +6,7 @@
 
 pub mod bwrap;
 pub mod macos;
+pub mod seccomp;
 
 use anyhow::Result;
 use std::path::Path;
