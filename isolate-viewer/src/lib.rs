@@ -11,7 +11,6 @@
     windows_subsystem = "windows"
 )]
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -480,6 +479,11 @@ fn preview_archive_entry(state: State<ViewerState>, index: usize) -> Result<File
         _ => {}
     }
 
+    // Refuse zip bombs before allocating or writing anything.
+    let limits = isolate_core::archive::ExtractLimits::from_env();
+    isolate_core::archive::check_entry(entry.size(), entry.compressed_size(), &limits)
+        .map_err(|e| e.to_string())?;
+
     // Extract entry to tmpfs
     let tmp_dir = PathBuf::from("/tmp");
     let extract_dir = tmp_dir.join(format!("isolate-preview-{}", std::process::id()));
@@ -496,10 +500,12 @@ fn preview_archive_entry(state: State<ViewerState>, index: usize) -> Result<File
     let extract_path = extract_dir.join(&leaf_name);
 
     // Read the entry content
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed to read entry content: {}", e))?;
+    let declared = entry.size();
+    let buf = isolate_core::archive::read_entry_capped(&mut entry, declared, &limits)
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&extract_dir);
+            e.to_string()
+        })?;
 
     // Write to tmpfs for consistent handling
     std::fs::write(&extract_path, &buf)

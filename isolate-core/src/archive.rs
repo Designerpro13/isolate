@@ -5,6 +5,119 @@
 //! independently of I/O.
 
 use serde::Serialize;
+use std::io::Read;
+use thiserror::Error;
+
+/// Default cap on the decompressed size of one previewed entry (256 MiB).
+pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
+/// Default cap on the compression ratio of one previewed entry.
+pub const DEFAULT_MAX_EXTRACT_RATIO: u64 = 200;
+/// The ratio check only applies to entries at least this large, so tiny but
+/// highly compressible files (e.g. a short run of zeros) are not rejected.
+pub const RATIO_CHECK_MIN_BYTES: u64 = 1024 * 1024;
+
+/// Limits applied when extracting a single archive entry for preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractLimits {
+    /// Max decompressed bytes. 0 = unlimited.
+    pub max_bytes: u64,
+    /// Max uncompressed/compressed ratio. 0 = unlimited.
+    pub max_ratio: u64,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_EXTRACT_BYTES,
+            max_ratio: DEFAULT_MAX_EXTRACT_RATIO,
+        }
+    }
+}
+
+impl ExtractLimits {
+    /// Read `ISOLATE_MAX_EXTRACT_BYTES` / `ISOLATE_MAX_EXTRACT_RATIO`, set by the
+    /// launcher from the host config. Missing or unparsable values use defaults.
+    pub fn from_env() -> Self {
+        let get = |k: &str, d: u64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(d)
+        };
+        Self {
+            max_bytes: get("ISOLATE_MAX_EXTRACT_BYTES", DEFAULT_MAX_EXTRACT_BYTES),
+            max_ratio: get("ISOLATE_MAX_EXTRACT_RATIO", DEFAULT_MAX_EXTRACT_RATIO),
+        }
+    }
+}
+
+/// Why an archive entry cannot be previewed.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum ExtractError {
+    #[error("Entry too large to preview ({size} bytes; limit {max} bytes)")]
+    TooLarge { size: u64, max: u64 },
+
+    #[error("Entry has a suspicious compression ratio ({ratio}:1; limit {max}:1)")]
+    RatioTooHigh { ratio: u64, max: u64 },
+
+    #[error("Failed to read entry content: {0}")]
+    Io(String),
+}
+
+/// Check an entry's declared sizes before reading it.
+pub fn check_entry(
+    declared_size: u64,
+    compressed_size: u64,
+    limits: &ExtractLimits,
+) -> Result<(), ExtractError> {
+    if limits.max_bytes > 0 && declared_size > limits.max_bytes {
+        return Err(ExtractError::TooLarge {
+            size: declared_size,
+            max: limits.max_bytes,
+        });
+    }
+    if limits.max_ratio > 0 && declared_size >= RATIO_CHECK_MIN_BYTES {
+        let ratio = declared_size / compressed_size.max(1);
+        if ratio > limits.max_ratio {
+            return Err(ExtractError::RatioTooHigh {
+                ratio,
+                max: limits.max_ratio,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Read an entry fully, never producing more than `limits.max_bytes`.
+///
+/// Declared sizes in an archive can lie, so the byte cap is enforced on the
+/// actual stream. The initial allocation is also bounded by the cap.
+pub fn read_entry_capped<R: Read>(
+    reader: R,
+    declared_size: u64,
+    limits: &ExtractLimits,
+) -> Result<Vec<u8>, ExtractError> {
+    let mut buf = Vec::new();
+    if limits.max_bytes == 0 {
+        let mut reader = reader;
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| ExtractError::Io(e.to_string()))?;
+        return Ok(buf);
+    }
+    buf.reserve(declared_size.min(limits.max_bytes) as usize);
+    reader
+        .take(limits.max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| ExtractError::Io(e.to_string()))?;
+    if buf.len() as u64 > limits.max_bytes {
+        return Err(ExtractError::TooLarge {
+            size: buf.len() as u64,
+            max: limits.max_bytes,
+        });
+    }
+    Ok(buf)
+}
 
 /// A single entry in a ZIP archive (file or directory).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -127,6 +240,80 @@ pub fn find_node<'a>(root: &'a ArchiveNode, path: &[&str]) -> Option<&'a Archive
         }
     }
     Some(current)
+}
+
+#[cfg(test)]
+mod extract_limit_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn limits(max_mib: u64, ratio: u64) -> ExtractLimits {
+        ExtractLimits { max_bytes: max_mib * MIB, max_ratio: ratio }
+    }
+
+    #[test]
+    fn small_entry_passes() {
+        assert_eq!(check_entry(1000, 500, &limits(1, 200)), Ok(()));
+    }
+
+    #[test]
+    fn oversized_entry_rejected() {
+        assert!(matches!(
+            check_entry(10 * MIB, 10 * MIB, &limits(5, 200)),
+            Err(ExtractError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn high_ratio_large_entry_rejected() {
+        assert!(matches!(
+            check_entry(100 * MIB, 1000, &limits(256, 200)),
+            Err(ExtractError::RatioTooHigh { .. })
+        ));
+    }
+
+    #[test]
+    fn zero_compressed_size_does_not_divide_by_zero() {
+        assert!(matches!(
+            check_entry(10 * MIB, 0, &limits(256, 200)),
+            Err(ExtractError::RatioTooHigh { .. })
+        ));
+    }
+
+    #[test]
+    fn tiny_compressible_entry_not_rejected_by_ratio() {
+        assert_eq!(check_entry(100_000, 10, &limits(256, 200)), Ok(()));
+    }
+
+    #[test]
+    fn zero_limits_mean_unlimited() {
+        let l = ExtractLimits { max_bytes: 0, max_ratio: 0 };
+        assert_eq!(check_entry(u64::MAX, 1, &l), Ok(()));
+    }
+
+    #[test]
+    fn capped_read_returns_data_within_limit() {
+        let data = vec![7u8; 1000];
+        let out = read_entry_capped(Cursor::new(data.clone()), 1000, &limits(1, 200)).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn capped_read_stops_when_declared_size_lies() {
+        // Declared 10 bytes, actually 3 MiB: the stream cap must catch it.
+        let data = vec![0u8; (3 * MIB) as usize];
+        let err = read_entry_capped(Cursor::new(data), 10, &limits(2, 200)).unwrap_err();
+        assert!(matches!(err, ExtractError::TooLarge { .. }));
+    }
+
+    #[test]
+    fn capped_read_does_not_preallocate_declared_size() {
+        // A forged declared size of u64::MAX must not trigger a huge allocation.
+        let out = read_entry_capped(Cursor::new(vec![1u8; 4]), u64::MAX, &limits(1, 200)).unwrap();
+        assert_eq!(out.len(), 4);
+    }
 }
 
 #[cfg(test)]
