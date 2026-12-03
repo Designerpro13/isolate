@@ -391,6 +391,19 @@ fn kill_process(pid: u32) -> Result<()> {
     }
 }
 
+/// Pure predicate: returns whether a session created at `created_at` is expired
+/// given the current time `now` and a `timeout_secs` value.
+///
+/// Returns `false` when `timeout_secs == 0` (expiry disabled).
+/// Otherwise returns `true` when the elapsed time exceeds `timeout_secs`.
+pub fn is_expired(created_at: DateTime<Utc>, now: DateTime<Utc>, timeout_secs: u64) -> bool {
+    if timeout_secs == 0 {
+        return false;
+    }
+    let elapsed = (now - created_at).num_seconds();
+    elapsed > timeout_secs as i64
+}
+
 /// Check if a process is still running (not zombie or dead).
 pub fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)]
