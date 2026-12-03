@@ -313,7 +313,7 @@ function setupCopyButton() {
   }
 }
 
-/** Render the launcher UI (placeholder for drag-and-drop, file picker, session list). */
+/** Render the launcher UI (drag-and-drop, file picker, session list). */
 function renderLauncher() {
   // Hide loading, show viewer
   els.loading.classList.add("hidden");
@@ -355,11 +355,190 @@ function renderLauncher() {
       <div class="launcher-sessions">
         <h2>Active Sessions</h2>
         <div id="session-list" class="session-list">
-          <p class="session-empty">No active sessions</p>
+          <p class="session-empty">Loading sessions…</p>
         </div>
       </div>
     </div>
   `;
+
+  // Wire drag-and-drop on the drop zone
+  setupLauncherDropZone();
+
+  // Wire file picker button
+  setupLauncherFilePicker();
+
+  // Load and render active sessions
+  loadSessionList();
+
+  // Set up periodic refresh every 5 seconds
+  setInterval(loadSessionList, 5000);
+}
+
+/** Load and render the active session list from the backend. */
+async function loadSessionList() {
+  const sessionListEl = document.getElementById("session-list");
+  if (!sessionListEl) return;
+
+  try {
+    const sessions = await invoke("list_sessions");
+
+    if (sessions.length === 0) {
+      sessionListEl.innerHTML = `<p class="session-empty">No active sessions</p>`;
+      return;
+    }
+
+    sessionListEl.innerHTML = "";
+    for (const session of sessions) {
+      const row = document.createElement("div");
+      row.className = "session-row";
+      row.dataset.sessionId = session.id;
+
+      const info = document.createElement("span");
+      info.className = "session-info";
+      info.textContent = `${session.id} \u2014 ${session.file_name}`;
+
+      const crashBtn = document.createElement("button");
+      crashBtn.className = "session-crash-btn";
+      crashBtn.textContent = "Crash";
+      crashBtn.addEventListener("click", () => crashSession(session.id, row));
+
+      row.appendChild(info);
+      row.appendChild(crashBtn);
+      sessionListEl.appendChild(row);
+    }
+  } catch (err) {
+    sessionListEl.innerHTML = `<p class="session-empty">Failed to load sessions</p>`;
+    console.error("Failed to load sessions:", err);
+  }
+}
+
+/** Crash a session and remove its row from the list. */
+async function crashSession(id, rowEl) {
+  try {
+    await invoke("crash_session", { id });
+    // Remove the row from the DOM
+    if (rowEl && rowEl.parentNode) {
+      rowEl.parentNode.removeChild(rowEl);
+    }
+    // If no rows left, show the empty message
+    const sessionListEl = document.getElementById("session-list");
+    if (sessionListEl && sessionListEl.children.length === 0) {
+      sessionListEl.innerHTML = `<p class="session-empty">No active sessions</p>`;
+    }
+  } catch (err) {
+    console.error(`Failed to crash session '${id}':`, err);
+  }
+}
+
+/** Open a file in a new sandboxed session via the backend IPC command. */
+async function openFileInSession(filePath) {
+  if (!filePath) return;
+  try {
+    await invoke("open_file_in_session", { path: filePath });
+  } catch (err) {
+    console.error("Failed to open file in session:", err);
+    // Show a brief error in the drop zone
+    const dropZone = document.getElementById("launcher-drop-zone");
+    if (dropZone) {
+      const originalHTML = dropZone.innerHTML;
+      dropZone.innerHTML = `<p class="drop-text" style="color: var(--error, #e74c3c);">⚠ ${escapeHtml(String(err))}</p>`;
+      setTimeout(() => {
+        dropZone.innerHTML = originalHTML;
+      }, 3000);
+    }
+  }
+}
+
+/** Set up drag-and-drop event listeners on the launcher drop zone. */
+function setupLauncherDropZone() {
+  const dropZone = document.getElementById("launcher-drop-zone");
+  if (!dropZone) return;
+
+  // Use Tauri's drag-drop event listener for file paths from the OS
+  // In Tauri v2 with withGlobalTauri, file drop events come through the
+  // webview's native drag events with file paths available.
+  dropZone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dropZone.classList.add("drag-over");
+  });
+
+  dropZone.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dropZone.classList.add("drag-over");
+  });
+
+  dropZone.addEventListener("dragleave", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dropZone.classList.remove("drag-over");
+  });
+
+  dropZone.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dropZone.classList.remove("drag-over");
+
+    // In Tauri v2, file drops from the OS provide file paths via dataTransfer.files
+    // but paths are only available through the Tauri drag-drop event system.
+    // For webview file drops, we get File objects — extract paths if available.
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        // Tauri webview exposes the native path on dropped files
+        const path = file.path || file.name;
+        if (path) {
+          await openFileInSession(path);
+        }
+      }
+    }
+  });
+
+  // Also listen for Tauri's onDragDropEvent if available (gives native file paths)
+  if (window.__TAURI__?.event?.listen) {
+    window.__TAURI__.event.listen("tauri://drag-drop", async (event) => {
+      const paths = event.payload?.paths || [];
+      for (const path of paths) {
+        await openFileInSession(path);
+      }
+    });
+  }
+}
+
+/** Set up the file picker button in the launcher. */
+function setupLauncherFilePicker() {
+  const pickBtn = document.getElementById("launcher-pick-file");
+  if (!pickBtn) return;
+
+  pickBtn.addEventListener("click", async () => {
+    try {
+      // Use Tauri's dialog plugin to open a file picker
+      const dialog = window.__TAURI__?.dialog;
+      if (!dialog) {
+        console.error("Tauri dialog plugin not available");
+        return;
+      }
+
+      const selected = await dialog.open({
+        multiple: true,
+        title: "Select a file to view securely",
+      });
+
+      if (selected) {
+        // `selected` is a string (single file) or array (multiple files)
+        const paths = Array.isArray(selected) ? selected : [selected];
+        for (const path of paths) {
+          if (path) {
+            await openFileInSession(path);
+          }
+        }
+      }
+    } catch (err) {
+      console.error("File picker error:", err);
+    }
+  });
 }
 
 /** Main entry point. */
