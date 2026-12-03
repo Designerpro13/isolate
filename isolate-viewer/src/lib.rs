@@ -224,6 +224,64 @@ fn base64_encode(data: &[u8]) -> String {
     result
 }
 
+/// Session info returned to the launcher frontend.
+#[derive(Serialize, Clone)]
+struct SessionInfo {
+    id: String,
+    file_name: String,
+    status: String,
+    uptime: String,
+}
+
+/// Tauri command: list all active sessions (launcher mode).
+///
+/// Loads the SessionManager, refreshes process statuses, and returns
+/// session info for each session.
+#[tauri::command]
+fn list_sessions() -> Result<Vec<SessionInfo>, String> {
+    // The sandboxed viewer renders untrusted content and must not manage sessions.
+    if !is_launcher_mode() {
+        return Err("list_sessions is only available in launcher mode".to_string());
+    }
+    let mut mgr = isolate_core::session::SessionManager::load()
+        .map_err(|e| format!("Failed to load session manager: {}", e))?;
+
+    mgr.refresh_statuses()
+        .map_err(|e| format!("Failed to refresh statuses: {}", e))?;
+
+    let sessions = mgr.list_sessions();
+    let infos: Vec<SessionInfo> = sessions
+        .iter()
+        .map(|s| SessionInfo {
+            id: s.id.clone(),
+            file_name: s.file_name.clone(),
+            status: s.status.to_string(),
+            uptime: s.uptime_display(),
+        })
+        .collect();
+
+    Ok(infos)
+}
+
+/// Tauri command: crash (destroy) a session by ID (launcher mode).
+///
+/// Loads the SessionManager and destroys the specified session (kills process
+/// and removes from store).
+#[tauri::command]
+fn crash_session(id: String) -> Result<(), String> {
+    // The sandboxed viewer renders untrusted content and must not manage sessions.
+    if !is_launcher_mode() {
+        return Err("crash_session is only available in launcher mode".to_string());
+    }
+    let mut mgr = isolate_core::session::SessionManager::load()
+        .map_err(|e| format!("Failed to load session manager: {}", e))?;
+
+    mgr.destroy_session(&id)
+        .map_err(|e| format!("Failed to destroy session '{}': {}", id, e))?;
+
+    Ok(())
+}
+
 /// Check whether the viewer is launched in launcher mode (`ISOLATE_LAUNCHER=1`).
 fn is_launcher_mode() -> bool {
     std::env::var("ISOLATE_LAUNCHER")
@@ -565,6 +623,92 @@ fn preview_archive_entry(state: State<ViewerState>, index: usize) -> Result<File
     Ok(file_content)
 }
 
+/// Tauri command: open a file in a new sandboxed viewing session.
+///
+/// This command is ONLY available in launcher mode (unsandboxed). It locates the
+/// `isolate` CLI binary and spawns `isolate -view <path>`, which handles sandbox
+/// setup and session creation. This is safe because the launcher runs on the host
+/// (not inside a sandbox) and only shows Isolate's own UI.
+#[tauri::command]
+fn open_file_in_session(path: String) -> Result<String, String> {
+    // Safety check: only allow in launcher mode
+    if !is_launcher_mode() {
+        return Err("open_file_in_session is only available in launcher mode".to_string());
+    }
+
+    // Canonicalize so the CLI always receives an absolute path. A path such as
+    // "--insecure" can then never be parsed as a command-line flag.
+    let path = std::fs::canonicalize(&path)
+        .map_err(|_| format!("File not found: {}", path))?
+        .to_string_lossy()
+        .into_owned();
+
+    // Locate the `isolate` CLI binary (same search strategy as find_viewer_binary)
+    let cli_bin = find_cli_binary()
+        .ok_or_else(|| "Could not locate the 'isolate' CLI binary. Ensure it is built and on PATH.".to_string())?;
+
+    // Spawn `isolate -view <path>` which handles sandbox + session creation
+    std::process::Command::new(&cli_bin)
+        .arg("-view")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn isolate -view: {}", e))?;
+
+    Ok(format!("Opening {} in a new session", path))
+}
+
+/// Locate the `isolate` CLI binary on the system.
+///
+/// Search order:
+/// 1. `ISOLATE_CLI_BIN` environment variable (explicit override)
+/// 2. Same directory as the current executable
+/// 3. Cargo target directories (for development)
+/// 4. `isolate` on PATH
+fn find_cli_binary() -> Option<PathBuf> {
+    // 1. Explicit override
+    if let Ok(path) = std::env::var("ISOLATE_CLI_BIN") {
+        let p = PathBuf::from(&path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+
+    // 2. Same directory as the current executable
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            let candidate = dir.join("isolate");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 3. Development: look in target/debug and target/release
+    for profile in &["debug", "release"] {
+        let candidate = PathBuf::from(format!("target/{}/isolate", profile));
+        if candidate.exists() {
+            return candidate.canonicalize().ok();
+        }
+    }
+
+    // 4. PATH lookup
+    if let Ok(output) = std::process::Command::new("which")
+        .arg("isolate")
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(s) = String::from_utf8(output.stdout) {
+                let p = PathBuf::from(s.trim());
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Debug command: forwards WebView console messages to stderr.
 /// Only active when ISOLATE_DEBUG is set (no IPC surface in production).
 #[tauri::command]
@@ -589,11 +733,13 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(ViewerState {
             file_path: Mutex::new(file_path),
         });
 
     // Register handlers — debug_log only in debug mode to keep IPC minimal.
+    // open_file_in_session is always registered but self-guards against non-launcher use.
     if debug_mode {
         builder = builder.invoke_handler(tauri::generate_handler![
             get_file_info,
@@ -601,6 +747,9 @@ pub fn run() {
             convert_office,
             list_archive,
             preview_archive_entry,
+            open_file_in_session,
+            list_sessions,
+            crash_session,
             debug_log
         ]);
     } else {
@@ -609,7 +758,10 @@ pub fn run() {
             load_file,
             convert_office,
             list_archive,
-            preview_archive_entry
+            preview_archive_entry,
+            open_file_in_session,
+            list_sessions,
+            crash_session
         ]);
     }
 
