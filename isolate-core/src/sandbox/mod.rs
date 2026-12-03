@@ -3,6 +3,9 @@
 //! Provides a `Sandbox` trait with platform-specific implementations:
 //! - `BwrapSandbox` for Linux (bubblewrap)
 //! - `SandboxExecBackend` for macOS (sandbox-exec / SBPL)
+//!
+//! There is deliberately no "run without isolation" backend: if no working
+//! sandbox is found, `detect_sandbox` returns an error.
 
 pub mod bwrap;
 pub mod macos;
@@ -12,15 +15,47 @@ use anyhow::Result;
 use std::path::Path;
 use std::process::Child;
 
+/// Resource limits applied to the sandboxed process tree (inherited by children).
+///
+/// `RLIMIT_AS` and `RLIMIT_NPROC` are intentionally not used: the former breaks
+/// the WebKit JIT and the latter counts every process of the host user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// Max CPU seconds per process (`RLIMIT_CPU`). `None` = unlimited.
+    pub cpu_secs: Option<u64>,
+    /// Max size in bytes of any file a process may write (`RLIMIT_FSIZE`).
+    pub fsize_bytes: Option<u64>,
+    /// Max open file descriptors (`RLIMIT_NOFILE`).
+    pub nofile: Option<u64>,
+    /// Disable core dumps (`RLIMIT_CORE = 0`).
+    pub no_core_dumps: bool,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            cpu_secs: Some(3600),
+            fsize_bytes: Some(512 * 1024 * 1024),
+            nofile: Some(4096),
+            no_core_dumps: true,
+        }
+    }
+}
+
 /// Configuration for spawning a sandboxed process.
+///
+/// Everything beyond the read-only target file is opt-in: `SandboxConfig::new`
+/// grants no GUI, no GPU and no extra mounts.
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     /// Path to the file to make available (read-only) inside the sandbox.
     pub file_path: std::path::PathBuf,
     /// Command to execute inside the sandbox.
     pub command: Vec<String>,
-    /// Whether to allow GUI (X11/Wayland) access.
+    /// Whether to allow GUI (X11/Wayland) access. Default: false.
     pub allow_gui: bool,
+    /// Whether to expose the GPU render nodes (`/dev/dri`). Default: false.
+    pub allow_gpu: bool,
     /// Additional read-only bind mounts (source, dest).
     pub extra_ro_binds: Vec<(String, String)>,
     /// Additional writable bind mounts (source, dest) — use sparingly.
@@ -30,6 +65,10 @@ pub struct SandboxConfig {
     /// Whether the sandbox should die when the launching process exits.
     /// Set to `false` for detached viewers that must persist after the CLI returns.
     pub die_with_parent: bool,
+    /// Apply the seccomp deny-list filter (Linux). Default: true.
+    pub seccomp: bool,
+    /// Resource limits for the sandboxed process tree.
+    pub limits: ResourceLimits,
 }
 
 impl SandboxConfig {
@@ -38,11 +77,14 @@ impl SandboxConfig {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
             command,
-            allow_gui: true,
+            allow_gui: false,
+            allow_gpu: false,
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
             env_vars: Vec::new(),
             die_with_parent: true,
+            seccomp: true,
+            limits: ResourceLimits::default(),
         }
     }
 }
@@ -59,50 +101,41 @@ pub trait Sandbox: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
-/// Auto-detect and return the appropriate sandbox backend for the current platform.
-pub fn detect_sandbox() -> Box<dyn Sandbox> {
+/// Auto-detect and return a working sandbox backend for the current platform.
+///
+/// Returns an error when no usable backend exists. There is no unsandboxed
+/// fallback.
+pub fn detect_sandbox() -> Result<Box<dyn Sandbox>> {
     #[cfg(target_os = "linux")]
     {
         let bwrap = bwrap::BwrapSandbox::new();
         if bwrap.is_available() {
-            return Box::new(bwrap);
+            return Ok(Box::new(bwrap));
         }
+        anyhow::bail!(
+            "No working sandbox backend: bubblewrap (bwrap) is missing or cannot create \
+             namespaces (are unprivileged user namespaces enabled?). \
+             Install bubblewrap, or re-run with --insecure to view WITHOUT isolation."
+        );
     }
 
     #[cfg(target_os = "macos")]
     {
         let macos = macos::SandboxExecBackend::new();
         if macos.is_available() {
-            return Box::new(macos);
+            return Ok(Box::new(macos));
         }
+        anyhow::bail!(
+            "No working sandbox backend: sandbox-exec is not available. \
+             Re-run with --insecure to view WITHOUT isolation."
+        );
     }
 
-    // Fallback: no sandbox available
-    Box::new(NoopSandbox)
-}
-
-/// A no-op sandbox that runs commands directly (fallback, NOT secure).
-struct NoopSandbox;
-
-impl Sandbox for NoopSandbox {
-    fn spawn(&self, config: &SandboxConfig) -> Result<Child> {
-        eprintln!("[WARNING] No sandbox backend available! Running without isolation.");
-        let mut cmd = std::process::Command::new(&config.command[0]);
-        if config.command.len() > 1 {
-            cmd.args(&config.command[1..]);
-        }
-        for (key, val) in &config.env_vars {
-            cmd.env(key, val);
-        }
-        let child = cmd.spawn()?;
-        Ok(child)
-    }
-
-    fn is_available(&self) -> bool {
-        true // Always "available" as fallback
-    }
-
-    fn name(&self) -> &'static str {
-        "none (UNSECURED)"
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        anyhow::bail!(
+            "No sandbox backend exists for this platform. \
+             Re-run with --insecure to view WITHOUT isolation."
+        );
     }
 }

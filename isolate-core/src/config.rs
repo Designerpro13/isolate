@@ -25,6 +25,72 @@ pub struct Config {
     /// Path to LibreOffice binary (auto-detected if not set)
     #[serde(default)]
     pub libreoffice_path: Option<String>,
+
+    /// Resource limits for the sandboxed viewer (`[limits]` table).
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+/// Resource limits for the sandboxed viewer. A value of 0 means "no limit"
+/// for the CPU, file-size and open-file settings.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct LimitsConfig {
+    /// Max CPU seconds per sandboxed process.
+    #[serde(default = "default_cpu_secs")]
+    pub cpu_secs: u64,
+    /// Max size (MiB) of any single file the sandbox may write.
+    #[serde(default = "default_max_file_mb")]
+    pub max_file_mb: u64,
+    /// Max open file descriptors.
+    #[serde(default = "default_max_open_files")]
+    pub max_open_files: u64,
+    /// Max decompressed size (MiB) of one archive entry that may be previewed.
+    #[serde(default = "default_max_extract_mb")]
+    pub max_extract_mb: u64,
+    /// Max compression ratio of one archive entry that may be previewed.
+    #[serde(default = "default_max_extract_ratio")]
+    pub max_extract_ratio: u64,
+}
+
+fn default_cpu_secs() -> u64 {
+    3600
+}
+fn default_max_file_mb() -> u64 {
+    512
+}
+fn default_max_open_files() -> u64 {
+    4096
+}
+fn default_max_extract_mb() -> u64 {
+    256
+}
+fn default_max_extract_ratio() -> u64 {
+    200
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            cpu_secs: default_cpu_secs(),
+            max_file_mb: default_max_file_mb(),
+            max_open_files: default_max_open_files(),
+            max_extract_mb: default_max_extract_mb(),
+            max_extract_ratio: default_max_extract_ratio(),
+        }
+    }
+}
+
+impl LimitsConfig {
+    /// Convert to the sandbox's rlimit settings (0 = unlimited).
+    pub fn to_resource_limits(&self) -> crate::sandbox::ResourceLimits {
+        let opt = |v: u64| if v == 0 { None } else { Some(v) };
+        crate::sandbox::ResourceLimits {
+            cpu_secs: opt(self.cpu_secs),
+            fsize_bytes: opt(self.max_file_mb).map(|m| m * 1024 * 1024),
+            nofile: opt(self.max_open_files),
+            no_core_dumps: true,
+        }
+    }
 }
 
 fn default_timeout() -> u64 {
@@ -42,7 +108,50 @@ impl Default for Config {
             virustotal_api_key: None,
             av_scanner: default_av_scanner(),
             libreoffice_path: None,
+            limits: LimitsConfig::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_default_when_missing_from_toml() {
+        let cfg: Config = toml::from_str("session_timeout_secs = 5").unwrap();
+        assert_eq!(cfg.limits, LimitsConfig::default());
+        assert_eq!(cfg.session_timeout_secs, 5);
+    }
+
+    #[test]
+    fn limits_round_trip() {
+        let mut cfg = Config::default();
+        cfg.limits.cpu_secs = 10;
+        cfg.limits.max_extract_mb = 7;
+        let s = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&s).unwrap();
+        assert_eq!(back.limits, cfg.limits);
+    }
+
+    #[test]
+    fn partial_limits_table_fills_defaults() {
+        let cfg: Config = toml::from_str("[limits]\ncpu_secs = 9").unwrap();
+        assert_eq!(cfg.limits.cpu_secs, 9);
+        assert_eq!(cfg.limits.max_open_files, 4096);
+    }
+
+    #[test]
+    fn zero_means_unlimited() {
+        let l = LimitsConfig { cpu_secs: 0, max_file_mb: 0, max_open_files: 0, ..Default::default() };
+        let r = l.to_resource_limits();
+        assert_eq!((r.cpu_secs, r.fsize_bytes, r.nofile), (None, None, None));
+    }
+
+    #[test]
+    fn mb_converted_to_bytes() {
+        let l = LimitsConfig { max_file_mb: 2, ..Default::default() };
+        assert_eq!(l.to_resource_limits().fsize_bytes, Some(2 * 1024 * 1024));
     }
 }
 

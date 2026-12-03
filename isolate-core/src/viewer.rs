@@ -4,8 +4,12 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+use crate::config::Config;
 use crate::sandbox::bwrap::BwrapSandbox;
 use crate::sandbox::SandboxConfig;
+
+/// `timeout` binary used to enforce the optional session lifetime inside the sandbox.
+const TIMEOUT_BIN: &str = "/usr/bin/timeout";
 
 /// The path inside the sandbox where the viewer binary is mounted.
 const SANDBOX_VIEWER_BIN: &str = "/tmp/isolate-viewer-bin";
@@ -68,13 +72,46 @@ pub fn find_viewer_binary() -> Option<PathBuf> {
 /// The viewer binary is mounted read-only inside the sandbox, and the target
 /// file is mounted read-only at its sandbox path. The viewer is told which
 /// file to load via the `ISOLATE_FILE` environment variable.
-pub fn build_viewer_config(file: &Path, viewer_bin: &Path) -> Result<SandboxConfig> {
+///
+/// Limits and the optional lifetime cap (`session_timeout_secs`) come from `app_config`.
+pub fn build_viewer_config(
+    file: &Path,
+    viewer_bin: &Path,
+    app_config: &Config,
+) -> Result<SandboxConfig> {
     let sandbox_file = BwrapSandbox::sandbox_file_path(file);
 
-    let mut config = SandboxConfig::new(
-        file,
-        vec![SANDBOX_VIEWER_BIN.to_string()],
-    );
+    let mut command = vec![SANDBOX_VIEWER_BIN.to_string()];
+    if app_config.session_timeout_secs > 0 {
+        // Enforce the lifetime cap from inside the sandbox; no host daemon needed.
+        if !Path::new(TIMEOUT_BIN).exists() {
+            anyhow::bail!(
+                "session_timeout_secs is set but {} is not available to enforce it",
+                TIMEOUT_BIN
+            );
+        }
+        command = vec![
+            TIMEOUT_BIN.to_string(),
+            "-s".to_string(),
+            "KILL".to_string(),
+            app_config.session_timeout_secs.to_string(),
+            SANDBOX_VIEWER_BIN.to_string(),
+        ];
+    }
+
+    let mut config = SandboxConfig::new(file, command);
+    config.limits = app_config.limits.to_resource_limits();
+    // Archive-preview caps are enforced by the viewer, which cannot read the host config.
+    config.env_vars.push((
+        "ISOLATE_MAX_EXTRACT_BYTES".to_string(),
+        (app_config.limits.max_extract_mb * 1024 * 1024).to_string(),
+    ));
+    config.env_vars.push((
+        "ISOLATE_MAX_EXTRACT_RATIO".to_string(),
+        app_config.limits.max_extract_ratio.to_string(),
+    ));
+    // The viewer window needs the display socket. GPU stays off: WebKit is
+    // told below to use software rendering.
     config.allow_gui = true;
     // The viewer must persist after `isolate -view` returns to the prompt.
     // Cleanup is handled by the session manager + `isolate -crash`.
@@ -130,11 +167,11 @@ pub fn webkit_support_binds() -> Vec<(String, String)> {
 }
 
 /// Locate the viewer and produce the full launch configuration.
-pub fn prepare_viewer_launch(file: &Path) -> Result<(SandboxConfig, PathBuf)> {
+pub fn prepare_viewer_launch(file: &Path, app_config: &Config) -> Result<(SandboxConfig, PathBuf)> {
     let viewer_bin = find_viewer_binary()
         .context("Could not locate the isolate-viewer binary. Build it with 'cargo build' or set ISOLATE_VIEWER_BIN.")?;
 
-    let config = build_viewer_config(file, &viewer_bin)?;
+    let config = build_viewer_config(file, &viewer_bin, app_config)?;
     Ok((config, viewer_bin))
 }
 
@@ -146,11 +183,13 @@ mod tests {
     fn test_build_viewer_config() {
         let file = Path::new("/tmp/document.pdf");
         let viewer = Path::new("/usr/bin/isolate-viewer");
-        let config = build_viewer_config(file, viewer).unwrap();
+        let config = build_viewer_config(file, viewer, &Config::default()).unwrap();
 
         // Command should invoke the sandboxed viewer binary
         assert_eq!(config.command, vec![SANDBOX_VIEWER_BIN.to_string()]);
         assert!(config.allow_gui);
+        assert!(!config.allow_gpu);
+        assert!(config.seccomp);
 
         // Viewer binary should be bind-mounted
         assert!(config
@@ -168,5 +207,33 @@ mod tests {
             isolate_file,
             Some("/tmp/isolate-file/document.pdf".to_string())
         );
+    }
+
+    #[test]
+    fn test_lifetime_cap_wraps_command_with_timeout() {
+        if !Path::new(TIMEOUT_BIN).exists() {
+            return;
+        }
+        let mut app = Config::default();
+        app.session_timeout_secs = 30;
+        let config =
+            build_viewer_config(Path::new("/tmp/a.pdf"), Path::new("/usr/bin/v"), &app).unwrap();
+        assert_eq!(
+            config.command,
+            vec![TIMEOUT_BIN, "-s", "KILL", "30", SANDBOX_VIEWER_BIN]
+        );
+    }
+
+    #[test]
+    fn test_limits_and_extract_caps_propagate() {
+        let mut app = Config::default();
+        app.limits.max_extract_mb = 3;
+        app.limits.max_extract_ratio = 50;
+        let config =
+            build_viewer_config(Path::new("/tmp/a.pdf"), Path::new("/usr/bin/v"), &app).unwrap();
+        assert_eq!(config.limits, app.limits.to_resource_limits());
+        let env = |k: &str| config.env_vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(env("ISOLATE_MAX_EXTRACT_BYTES"), Some((3u64 * 1024 * 1024).to_string()));
+        assert_eq!(env("ISOLATE_MAX_EXTRACT_RATIO"), Some("50".to_string()));
     }
 }

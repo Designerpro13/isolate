@@ -27,6 +27,10 @@ pub enum Command {
     View {
         /// Path to the file to open
         file: PathBuf,
+
+        /// DANGEROUS: open the file even if no working sandbox is available
+        #[arg(long)]
+        insecure: bool,
     },
 
     /// Forcefully destroy a viewing session
@@ -60,11 +64,11 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
-        Command::View { file } => {
+        Command::View { file, insecure } => {
             let file = file
                 .canonicalize()
                 .with_context(|| format!("File not found: {}", file.display()))?;
-            commands::view(&file, cli.verbose)
+            commands::view(&file, cli.verbose, insecure)
         }
         Command::Crash { target } => commands::crash(&target, cli.verbose),
         Command::New => commands::new_gui(cli.verbose),

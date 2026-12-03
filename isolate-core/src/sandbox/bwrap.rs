@@ -7,10 +7,15 @@
 //! - Process dies with parent
 
 use anyhow::{Context, Result};
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use super::{Sandbox, SandboxConfig};
+use super::{seccomp, Sandbox, SandboxConfig};
 
 /// The directory inside the sandbox where the target file is mounted.
 pub const SANDBOX_FILE_DIR: &str = "/tmp/isolate-file";
@@ -28,6 +33,11 @@ impl BwrapSandbox {
         Self { bwrap_path }
     }
 
+    /// Create a BwrapSandbox that uses a specific bwrap binary.
+    pub fn with_path(bwrap_path: impl Into<PathBuf>) -> Self {
+        Self { bwrap_path: bwrap_path.into() }
+    }
+
     /// Get the path where the target file will appear inside the sandbox.
     pub fn sandbox_file_path(host_file: &Path) -> PathBuf {
         PathBuf::from(SANDBOX_FILE_DIR).join(
@@ -36,7 +46,10 @@ impl BwrapSandbox {
     }
 
     /// Build the full bwrap command with all isolation flags.
-    pub fn build_command(&self, config: &SandboxConfig) -> Command {
+    ///
+    /// Returns the command plus the seccomp program fd (if enabled). The caller
+    /// must keep the fd alive until the command has been spawned.
+    pub fn build_command(&self, config: &SandboxConfig) -> Result<(Command, Option<OwnedFd>)> {
         let mut cmd = Command::new(&self.bwrap_path);
 
         // System libraries (read-only)
@@ -107,6 +120,11 @@ impl BwrapSandbox {
             self.add_gui_access(&mut cmd);
         }
 
+        // GPU render nodes (opt-in)
+        if config.allow_gpu {
+            self.add_gpu_access(&mut cmd);
+        }
+
         // Namespace isolation
         cmd.arg("--unshare-net"); // No network
         cmd.arg("--unshare-pid"); // Isolated PID namespace
@@ -135,30 +153,86 @@ impl BwrapSandbox {
             cmd.arg("--setenv").arg(key).arg(val);
         }
 
+        // Second isolation layer: seccomp deny-list (fail closed if unsupported).
+        let seccomp_fd = if config.seccomp {
+            if !seccomp::supported() {
+                anyhow::bail!(
+                    "seccomp filtering is not supported on this architecture; \
+                     refusing to start the sandbox without it"
+                );
+            }
+            let fd = make_seccomp_fd(&seccomp::filter_bytes())?;
+            cmd.arg("--seccomp").arg(fd.as_raw_fd().to_string());
+            Some(fd)
+        } else {
+            None
+        };
+
         // The command to execute inside the sandbox
         cmd.arg("--");
         for arg in &config.command {
             cmd.arg(arg);
         }
 
-        cmd
+        // Resource limits (inherited through bwrap by the sandboxed tree) and
+        // making the seccomp fd survive exec.
+        let limits = &config.limits;
+        let mut rlimits = Vec::with_capacity(4);
+        if let Some(v) = limits.cpu_secs {
+            rlimits.push((libc::RLIMIT_CPU, v));
+        }
+        if let Some(v) = limits.fsize_bytes {
+            rlimits.push((libc::RLIMIT_FSIZE, v));
+        }
+        if let Some(v) = limits.nofile {
+            rlimits.push((libc::RLIMIT_NOFILE, v));
+        }
+        if limits.no_core_dumps {
+            rlimits.push((libc::RLIMIT_CORE, 0));
+        }
+        let raw_fd = seccomp_fd.as_ref().map(|f| f.as_raw_fd());
+        // SAFETY: the closure only calls async-signal-safe functions
+        // (fcntl, setrlimit) and does not allocate.
+        unsafe {
+            cmd.pre_exec(move || {
+                if let Some(fd) = raw_fd {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                for (res, val) in rlimits.iter() {
+                    let rl = libc::rlimit {
+                        rlim_cur: *val as libc::rlim_t,
+                        rlim_max: *val as libc::rlim_t,
+                    };
+                    if libc::setrlimit(*res, &rl) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        Ok((cmd, seccomp_fd))
     }
 
     /// Build the bwrap command and return it as a string (for debugging).
-    pub fn command_string(&self, config: &SandboxConfig) -> String {
-        let cmd = self.build_command(config);
-        format!("{:?}", cmd)
+    pub fn command_string(&self, config: &SandboxConfig) -> Result<String> {
+        let (cmd, _fd) = self.build_command(config)?;
+        Ok(format!("{:?}", cmd))
     }
 
     /// Add X11/Wayland socket access for GUI applications.
     fn add_gui_access(&self, cmd: &mut Command) {
         // X11
         if let Ok(display) = std::env::var("DISPLAY") {
-            let x11_socket = "/tmp/.X11-unix";
-            if std::path::Path::new(x11_socket).exists() {
-                cmd.arg("--bind").arg(x11_socket).arg(x11_socket);
+            // Bind only this display's socket, never the whole socket directory.
+            if let Some(x11_socket) = x11_socket_for_display(&display) {
+                if x11_socket.exists() {
+                    cmd.arg("--bind").arg(&x11_socket).arg(&x11_socket);
+                    cmd.arg("--setenv").arg("DISPLAY").arg(&display);
+                }
             }
-            cmd.arg("--setenv").arg("DISPLAY").arg(&display);
 
             // Xauthority
             if let Ok(xauth) = std::env::var("XAUTHORITY") {
@@ -181,7 +255,10 @@ impl BwrapSandbox {
             if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
                 let socket_path = format!("{}/{}", xdg_runtime, wayland_display);
                 if std::path::Path::new(&socket_path).exists() {
-                    let sandbox_runtime = "/run/user/1000";
+                    // SAFETY: getuid has no preconditions and cannot fail.
+                    let uid = unsafe { libc::getuid() };
+                    let sandbox_runtime = format!("/run/user/{}", uid);
+                    let sandbox_runtime = sandbox_runtime.as_str();
                     cmd.arg("--dir").arg(sandbox_runtime);
                     cmd.arg("--bind")
                         .arg(&socket_path)
@@ -196,11 +273,6 @@ impl BwrapSandbox {
             }
         }
 
-        // DRI for GPU rendering (needed for smooth webview)
-        if std::path::Path::new("/dev/dri").exists() {
-            cmd.arg("--dev-bind").arg("/dev/dri").arg("/dev/dri");
-        }
-
         // Font config and themes
         if let Ok(home) = std::env::var("HOME") {
             let font_dir = format!("{}/.local/share/fonts", home);
@@ -213,7 +285,13 @@ impl BwrapSandbox {
             }
         }
 
-        // Shared libraries for GPU/Mesa
+    }
+
+    /// Add GPU render-node access (opt-in via `allow_gpu`).
+    fn add_gpu_access(&self, cmd: &mut Command) {
+        if std::path::Path::new("/dev/dri").exists() {
+            cmd.arg("--dev-bind").arg("/dev/dri").arg("/dev/dri");
+        }
         for lib_path in &["/usr/share/glvnd", "/usr/share/vulkan", "/etc/vulkan"] {
             if std::path::Path::new(lib_path).exists() {
                 cmd.arg("--ro-bind").arg(lib_path).arg(lib_path);
@@ -223,7 +301,7 @@ impl BwrapSandbox {
 
     /// Spawn a command inside the sandbox, capturing stdout/stderr.
     pub fn spawn_captured(&self, config: &SandboxConfig) -> Result<Child> {
-        let mut cmd = self.build_command(config);
+        let (mut cmd, _seccomp_fd) = self.build_command(config)?;
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         let child = cmd
@@ -235,24 +313,56 @@ impl BwrapSandbox {
 
 impl Sandbox for BwrapSandbox {
     fn spawn(&self, config: &SandboxConfig) -> Result<Child> {
-        let mut cmd = self.build_command(config);
+        let (mut cmd, _seccomp_fd) = self.build_command(config)?;
         let child = cmd
             .spawn()
             .with_context(|| "Failed to spawn bubblewrap sandbox")?;
         Ok(child)
     }
 
+    /// Functional probe: bwrap must be able to create the namespaces we rely on.
+    /// `--version` alone is not enough (e.g. user namespaces may be disabled).
     fn is_available(&self) -> bool {
         Command::new(&self.bwrap_path)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
+            .args(["--unshare-all", "--ro-bind", "/", "/", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
             .unwrap_or(false)
     }
 
     fn name(&self) -> &'static str {
         "bubblewrap (bwrap)"
     }
+}
+
+/// Map a local `DISPLAY` value (`:0`, `:1.0`) to its X11 unix socket path.
+/// Remote displays (`host:0`) have no local socket and return `None`.
+pub fn x11_socket_for_display(display: &str) -> Option<PathBuf> {
+    let rest = display.strip_prefix(':')?;
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if num.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(format!("/tmp/.X11-unix/X{}", num)))
+}
+
+/// Create a sealed-in-memory file holding the seccomp program, positioned at
+/// offset 0, with CLOEXEC set (the child's `pre_exec` clears it).
+fn make_seccomp_fd(program: &[u8]) -> Result<OwnedFd> {
+    let name = CString::new("isolate-seccomp")?;
+    // SAFETY: valid NUL-terminated name; flags are a valid constant.
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error()).context("memfd_create failed");
+    }
+    // SAFETY: `raw` is a freshly created, owned descriptor.
+    let mut file = unsafe { File::from_raw_fd(raw) };
+    file.write_all(program).context("writing seccomp program")?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(OwnedFd::from(file))
 }
 
 /// Locate the bwrap binary on the system.
@@ -297,8 +407,137 @@ mod tests {
             vec!["cat".into(), "/tmp/isolate-file/test.pdf".into()],
         );
         assert_eq!(config.file_path, PathBuf::from("/tmp/test.pdf"));
-        assert!(config.allow_gui);
+        // Nothing is granted by default.
+        assert!(!config.allow_gui);
+        assert!(!config.allow_gpu);
+        assert!(config.seccomp);
         assert!(config.extra_ro_binds.is_empty());
+        assert!(config.extra_rw_binds.is_empty());
+    }
+
+    #[test]
+    fn test_unavailable_when_bwrap_missing() {
+        let sandbox = BwrapSandbox::with_path("/nonexistent/bwrap");
+        assert!(!sandbox.is_available());
+    }
+
+    #[test]
+    fn test_x11_socket_for_display() {
+        assert_eq!(
+            x11_socket_for_display(":0"),
+            Some(PathBuf::from("/tmp/.X11-unix/X0"))
+        );
+        assert_eq!(
+            x11_socket_for_display(":12.1"),
+            Some(PathBuf::from("/tmp/.X11-unix/X12"))
+        );
+        assert_eq!(x11_socket_for_display("remote:0"), None);
+        assert_eq!(x11_socket_for_display(":"), None);
+    }
+
+    fn args_of(sandbox: &BwrapSandbox, config: &SandboxConfig) -> Vec<String> {
+        let (cmd, _fd) = sandbox.build_command(config).unwrap();
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn test_default_config_grants_no_gui_or_gpu() {
+        let sandbox = BwrapSandbox::new();
+        let config = SandboxConfig::new("/tmp/x.pdf", vec!["true".into()]);
+        let args = args_of(&sandbox, &config);
+        assert!(!args.iter().any(|a| a == "/dev/dri"));
+        assert!(!args.iter().any(|a| a == "/tmp/.X11-unix"));
+        assert!(!args.iter().any(|a| a == "DISPLAY"));
+    }
+
+    #[test]
+    fn test_gui_never_binds_whole_x11_dir() {
+        let sandbox = BwrapSandbox::new();
+        let mut config = SandboxConfig::new("/tmp/x.pdf", vec!["true".into()]);
+        config.allow_gui = true;
+        let args = args_of(&sandbox, &config);
+        assert!(!args.iter().any(|a| a == "/tmp/.X11-unix"));
+        assert!(!args.iter().any(|a| a == "/dev/dri"));
+    }
+
+    #[test]
+    fn test_gpu_only_when_opted_in() {
+        if !Path::new("/dev/dri").exists() {
+            return;
+        }
+        let sandbox = BwrapSandbox::new();
+        let mut config = SandboxConfig::new("/tmp/x.pdf", vec!["true".into()]);
+        config.allow_gpu = true;
+        let args = args_of(&sandbox, &config);
+        assert!(args.iter().any(|a| a == "/dev/dri"));
+    }
+
+    #[test]
+    fn test_seccomp_flag_present_only_when_enabled() {
+        let sandbox = BwrapSandbox::new();
+        let mut config = SandboxConfig::new("/tmp/x.pdf", vec!["true".into()]);
+        assert!(args_of(&sandbox, &config).iter().any(|a| a == "--seccomp"));
+        config.seccomp = false;
+        assert!(!args_of(&sandbox, &config).iter().any(|a| a == "--seccomp"));
+    }
+
+    /// Run a python snippet in the sandbox and return (exit ok, stdout).
+    fn run_python(config_tweak: impl FnOnce(&mut SandboxConfig), code: &str) -> Option<(bool, String)> {
+        let sandbox = BwrapSandbox::new();
+        if !sandbox.is_available() || !Path::new("/usr/bin/python3").exists() {
+            eprintln!("SKIPPING: bwrap or python3 not available");
+            return None;
+        }
+        let tmp_file = format!("/tmp/isolate_test_py_{}_{}.txt", std::process::id(), code.len());
+        std::fs::write(&tmp_file, "x").unwrap();
+        let mut config = SandboxConfig::new(
+            &tmp_file,
+            vec!["/usr/bin/python3".into(), "-c".into(), code.into()],
+        );
+        config_tweak(&mut config);
+        let mut child = sandbox.spawn_captured(&config).unwrap();
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        let status = child.wait().unwrap();
+        let _ = std::fs::remove_file(&tmp_file);
+        Some((status.success(), stdout))
+    }
+
+    const PTRACE_PROBE: &str = "import ctypes\n\
+        libc = ctypes.CDLL(None, use_errno=True)\n\
+        r = libc.ptrace(0, 0, 0, 0)\n\
+        print('ptrace', r, ctypes.get_errno())";
+
+    #[test]
+    fn test_seccomp_blocks_ptrace() {
+        if let Some((_ok, out)) = run_python(|_| {}, PTRACE_PROBE) {
+            assert!(out.contains("ptrace -1 1"), "ptrace should fail with EPERM, got: {}", out);
+        }
+    }
+
+    #[test]
+    fn test_ptrace_allowed_without_seccomp_control() {
+        // Control: proves the probe above really is blocked by the filter.
+        if let Some((_ok, out)) = run_python(|c| c.seccomp = false, PTRACE_PROBE) {
+            assert!(out.contains("ptrace 0 0"), "control run should succeed, got: {}", out);
+        }
+    }
+
+    #[test]
+    fn test_seccomp_allows_normal_work() {
+        if let Some((ok, out)) = run_python(|_| {}, "print(sum(range(10)))") {
+            assert!(ok);
+            assert_eq!(out.trim(), "45");
+        }
+    }
+
+    #[test]
+    fn test_fsize_limit_enforced() {
+        let code = "import resource\n\
+            print(resource.getrlimit(resource.RLIMIT_FSIZE)[0], resource.getrlimit(resource.RLIMIT_CORE)[0])";
+        if let Some((_ok, out)) = run_python(|c| c.limits.fsize_bytes = Some(1_000_000), code) {
+            assert_eq!(out.trim(), "1000000 0");
+        }
     }
 
     #[test]

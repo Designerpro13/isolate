@@ -8,7 +8,10 @@ use crate::sandbox::detect_sandbox;
 use crate::session::{generate_session_id, SessionManager};
 
 /// Handle `isolate -view <file>` command.
-pub fn view(file: &Path, verbose: bool) -> Result<()> {
+///
+/// Without a working sandbox this fails, unless `insecure` is set, in which case
+/// the viewer runs WITHOUT isolation after a loud warning.
+pub fn view(file: &Path, verbose: bool, insecure: bool) -> Result<()> {
     // Validate file exists
     if !file.exists() {
         anyhow::bail!("File not found: {}", file.display());
@@ -22,31 +25,19 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
     }
 
     // Detect sandbox backend
-    let sandbox = detect_sandbox();
+    // Fail closed: no working sandbox means no viewing, unless --insecure.
+    let sandbox = match detect_sandbox() {
+        Ok(s) => Some(s),
+        Err(e) if insecure => {
+            eprintln!("[WARNING] {}", e);
+            eprintln!("[WARNING] --insecure given: continuing WITHOUT sandbox isolation!");
+            None
+        }
+        Err(e) => return Err(e.context("Refusing to open the file without isolation")),
+    };
+    let sandbox_name = sandbox.as_ref().map(|s| s.name()).unwrap_or("none (UNSECURED)");
     if verbose {
-        eprintln!("[isolate] Sandbox backend: {}", sandbox.name());
-        eprintln!("[isolate] Sandbox available: {}", sandbox.is_available());
-    }
-
-    if !sandbox.is_available() {
-        // On macOS, refuse to launch without sandbox isolation (Req 7.5).
-        // There is no unsandboxed fallback on macOS.
-        #[cfg(target_os = "macos")]
-        {
-            anyhow::bail!(
-                "sandbox-exec is not available on this system. \
-                 Cannot launch viewer without isolation on macOS."
-            );
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            eprintln!(
-                "[WARNING] Sandbox backend '{}' is not available. Install it for secure viewing.",
-                sandbox.name()
-            );
-            eprintln!("[WARNING] Continuing without sandbox isolation!");
-        }
+        eprintln!("[isolate] Sandbox backend: {}", sandbox_name);
     }
 
     // For now, we'll launch the viewer directly.
@@ -61,7 +52,7 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
     println!();
     println!("  File:     {}", file.display());
     println!("  Type:     {}", category.label());
-    println!("  Sandbox:  {}", sandbox.name());
+    println!("  Sandbox:  {}", sandbox_name);
     println!();
 
     // Create a session
@@ -90,7 +81,11 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
 
     if let Some(viewer_bin) = viewer_bin {
         // Build the viewer launch config
-        let mut config = crate::viewer::build_viewer_config(file, &viewer_bin)
+        let app_config = crate::config::Config::load().unwrap_or_else(|e| {
+            eprintln!("[WARNING] Could not load config ({}); using defaults", e);
+            crate::config::Config::default()
+        });
+        let mut config = crate::viewer::build_viewer_config(file, &viewer_bin, &app_config)
             .context("Failed to build viewer config")?;
 
         // Add WebKit support binds
@@ -98,9 +93,10 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
             .extra_ro_binds
             .extend(crate::viewer::webkit_support_binds());
 
-        if sandbox.is_available() {
+        if let Some(sandbox) = &sandbox {
             if verbose {
                 eprintln!("[isolate] Launching viewer in sandbox...");
+                print_protections(&config);
             }
 
             // Generate the session ID before spawning so it can be passed into the sandbox
@@ -138,6 +134,10 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
             println!("    • Read-only file access");
             println!("    • No network");
             println!("    • Isolated process namespace");
+            if config.seccomp {
+                println!("    • Seccomp syscall filter");
+            }
+            println!("    • Resource limits (CPU, file size, open files)");
 
             // Detach: don't wait. The viewer runs independently.
             // The session persists until the window closes or `isolate -crash`.
@@ -156,7 +156,17 @@ pub fn view(file: &Path, verbose: bool) -> Result<()> {
     Ok(())
 }
 
-/// Launch the viewer without a sandbox (fallback when bwrap is unavailable).
+/// Print the isolation layers that are active for this launch (verbose mode).
+fn print_protections(config: &crate::sandbox::SandboxConfig) {
+    let onoff = |b: bool| if b { "on" } else { "off" };
+    eprintln!("[isolate] Protections:");
+    eprintln!("[isolate]   seccomp filter: {}", onoff(config.seccomp));
+    eprintln!("[isolate]   GUI sockets:    {}", onoff(config.allow_gui));
+    eprintln!("[isolate]   GPU devices:    {}", onoff(config.allow_gpu));
+    eprintln!("[isolate]   limits:         {:?}", config.limits);
+}
+
+/// Launch the viewer WITHOUT a sandbox. Only reachable with `--insecure`.
 /// Passes the file path directly via ISOLATE_FILE.
 fn launch_unsandboxed(
     file: &Path,

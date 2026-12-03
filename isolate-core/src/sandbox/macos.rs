@@ -188,15 +188,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn make_config(file_path: &str) -> SandboxConfig {
-        SandboxConfig {
-            file_path: PathBuf::from(file_path),
-            command: vec!["viewer".into(), "--file".into(), file_path.into()],
-            allow_gui: true,
-            extra_ro_binds: Vec::new(),
-            extra_rw_binds: Vec::new(),
-            env_vars: Vec::new(),
-            die_with_parent: true,
-        }
+        let mut config = SandboxConfig::new(
+            PathBuf::from(file_path),
+            vec!["viewer".into(), "--file".into(), file_path.into()],
+        );
+        config.allow_gui = true;
+        config
     }
 
     #[test]
